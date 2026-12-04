@@ -3,13 +3,17 @@ export default async function handler(req: any, res: any) {
     return res.status(405).json({ error: 'Method not allowed' });
   }
 
-  const apiKey = process.env.GEMINI_API_KEY || req.body?.customKey;
+  const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
-    return res.status(400).json({ error: 'Server par GEMINI_API_KEY set nahi hai' });
+    return res.status(500).json({ error: 'Vercel par GEMINI_API_KEY nahi mili. Redeploy karein.' });
   }
 
-  const { parts } = req.body;
-  const models = ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-1.5-flash'];
+  const { parts } = req.body || {};
+  if (!parts || !Array.isArray(parts)) {
+    return res.status(400).json({ error: 'Invalid request parts' });
+  }
+
+  const models = ['gemini-2.5-flash', 'gemini-2.0-flash'];
   let lastError = '';
 
   for (const model of models) {
