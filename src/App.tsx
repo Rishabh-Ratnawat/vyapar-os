@@ -99,7 +99,7 @@ interface ScannedBillItem {
   qty: number;
   newPurchasePrice: number;
   sellingPrice: number;
-  oldPurchasePrice: number | null; // null means new item
+  oldPurchasePrice: number | null;
   addToStock: boolean;
 }
 
@@ -110,17 +110,81 @@ const DEFAULT_VARIANTS_BY_TYPE: Record<string, string[]> = {
   General: ['Standard', 'Premium'],
 };
 
+// Helper: Call Gemini API with automatic model fallback & JSON mode
+async function callGeminiAPI(apiKey: string, parts: any[]) {
+  const models = ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-1.5-flash'];
+  let lastError = '';
+
+  for (const model of models) {
+    try {
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [{ parts }],
+            generationConfig: {
+              responseMimeType: 'application/json',
+            },
+          }),
+        }
+      );
+      const data = await res.json();
+      if (!res.ok) {
+        lastError = data?.error?.message || `HTTP ${res.status}`;
+        continue;
+      }
+      const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+      if (rawText) {
+        const clean = rawText.replace(/```json|```/g, '').trim();
+        return JSON.parse(clean);
+      }
+    } catch (e: any) {
+      lastError = e?.message || 'Network error';
+    }
+  }
+  throw new Error(lastError || 'Gemini API response failed');
+}
+
+// Offline Smart Hindi/Hinglish Fallback Parser
+function offlineFallbackParse(text: string): VoiceParsedAction {
+  const lower = text.toLowerCase();
+  const numMatch = text.match(/(\d+(\.\d+)?)/);
+  const amount = numMatch ? Number(numMatch[1]) : 0;
+
+  let type: 'udhaar' | 'sale' | 'expense' = 'udhaar';
+  if (lower.includes('bik') || lower.includes('bech') || lower.includes('sale') || lower.includes('cash')) {
+    type = 'sale';
+  } else if (lower.includes('kharch') || lower.includes('chai') || lower.includes('bhada') || lower.includes('bijli')) {
+    type = 'expense';
+  }
+
+  // Extract name by removing numbers and common Hindi filler words
+  const cleanedName = text
+    .replace(/\d+/g, '')
+    .replace(/(के|का|की|को|रुपये|रुपए|उधार|लिख|दो|ऐड|कर|बिक|गया|खर्चा|तारीख|ke|ka|ki|ko|rupaye|udhaar|likh|do|add|kar)/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  return {
+    type,
+    name: cleanedName || (type === 'expense' ? 'Dukaan Kharcha' : 'Customer'),
+    variantLabel: '',
+    qty: 1,
+    amount,
+    rawText: text,
+  };
+}
+
 export default function App() {
-  // Navigation & Mode
   const [activeTab, setActiveTab] = useState<'billing' | 'stock' | 'khata' | 'galla'>('billing');
   const [khataSubTab, setKhataSubTab] = useState<'customer' | 'wholesaler'>('customer');
   const [isStaffMode, setIsStaffMode] = useState(false);
 
-  // Gemini API Key
   const [geminiKey, setGeminiKey] = useState<string>(() => localStorage.getItem('vyapar_gemini_key') || '');
   const [showKeyModal, setShowKeyModal] = useState(false);
 
-  // Persistent States
   const [shop, setShop] = useState<ShopProfile | null>(() => {
     const saved = localStorage.getItem('vyapar_shop');
     return saved ? JSON.parse(saved) : null;
@@ -151,13 +215,11 @@ export default function App() {
     return saved ? JSON.parse(saved) : [];
   });
 
-  // Onboarding Form
   const [shopName, setShopName] = useState('');
   const [upiId, setUpiId] = useState('');
   const [shopType, setShopType] = useState<'Footwear' | 'Clothing' | 'Kirana' | 'General'>('Footwear');
   const [ownerPin, setOwnerPin] = useState('1234');
 
-  // Inventory States
   const [showAddModal, setShowAddModal] = useState(false);
   const [filterMode, setFilterMode] = useState<'all' | 'low' | 'dead'>('all');
   const [searchQuery, setSearchQuery] = useState('');
@@ -166,7 +228,6 @@ export default function App() {
   const [itemPhoto, setItemPhoto] = useState<string>('');
   const [variants, setVariants] = useState<Variant[]>([]);
 
-  // Billing States
   const [billSearch, setBillSearch] = useState('');
   const [selectedProductForVariant, setSelectedProductForVariant] = useState<Product | null>(null);
   const [cart, setCart] = useState<CartItem[]>([]);
@@ -174,7 +235,6 @@ export default function App() {
   const [directItemName, setDirectItemName] = useState('');
   const [directAmount, setDirectAmount] = useState('');
 
-  // Checkout & Receipt Modal States
   const [showCheckoutModal, setShowCheckoutModal] = useState(false);
   const [customerName, setCustomerName] = useState('');
   const [customerPhone, setCustomerPhone] = useState('');
@@ -182,7 +242,6 @@ export default function App() {
   const [completedBill, setCompletedBill] = useState<Bill | null>(null);
   const [showPastBillsModal, setShowPastBillsModal] = useState(false);
 
-  // Khata & Wholesaler Modals
   const [showAddUdhaarModal, setShowAddUdhaarModal] = useState(false);
   const [uName, setUName] = useState('');
   const [uPhone, setUPhone] = useState('');
@@ -197,26 +256,24 @@ export default function App() {
   const [wPhoto, setWPhoto] = useState('');
   const [viewBillPhoto, setViewBillPhoto] = useState<string | null>(null);
 
-  // Expense Modal
   const [showExpenseModal, setShowExpenseModal] = useState(false);
   const [expTitle, setExpTitle] = useState('');
   const [expAmount, setExpAmount] = useState('');
 
-  // --- AI VOICE-TO-ENTRY STATES ---
+  // Voice & OCR States
   const [showVoiceModal, setShowVoiceModal] = useState(false);
   const [isListening, setIsListening] = useState(false);
   const [voiceTranscript, setVoiceTranscript] = useState('');
   const [voiceLoading, setVoiceLoading] = useState(false);
   const [voiceParsed, setVoiceParsed] = useState<VoiceParsedAction | null>(null);
+  const [voiceNote, setVoiceNote] = useState('');
 
-  // --- AI PARCHA SCAN (OCR) STATES ---
   const [showOcrModal, setShowOcrModal] = useState(false);
   const [ocrLoading, setOcrLoading] = useState(false);
   const [ocrDealerName, setOcrDealerName] = useState('');
   const [ocrPhotoBase64, setOcrPhotoBase64] = useState('');
   const [ocrItems, setOcrItems] = useState<ScannedBillItem[]>([]);
 
-  // Sync LocalStorage
   useEffect(() => {
     if (shop) localStorage.setItem('vyapar_shop', JSON.stringify(shop));
   }, [shop]);
@@ -237,12 +294,12 @@ export default function App() {
   }, [expenses]);
 
   const saveGeminiKey = (key: string) => {
-    setGeminiKey(key.trim());
-    localStorage.setItem('vyapar_gemini_key', key.trim());
+    const cleanKey = key.trim();
+    setGeminiKey(cleanKey);
+    localStorage.setItem('vyapar_gemini_key', cleanKey);
     setShowKeyModal(false);
   };
 
-  // Helper: Compress Image
   const compressImage = (file: File, maxWidth: number, callback: (base64: string) => void) => {
     const reader = new FileReader();
     reader.onload = (event) => {
@@ -261,7 +318,6 @@ export default function App() {
     reader.readAsDataURL(file);
   };
 
-  // --- STAFF LOCK TOGGLE ---
   const toggleStaffMode = () => {
     if (!isStaffMode) {
       setIsStaffMode(true);
@@ -277,14 +333,12 @@ export default function App() {
     }
   };
 
-  // --- SHOP SETUP ---
   const handleSaveShop = (e: React.FormEvent) => {
     e.preventDefault();
     if (!shopName.trim()) return;
     setShop({ shopName, upiId, shopType, ownerPin: ownerPin || '1234' });
   };
 
-  // --- INVENTORY FUNCTIONS ---
   const openAddProduct = () => {
     const defaults = DEFAULT_VARIANTS_BY_TYPE[shop?.shopType || 'General'];
     const today = new Date().toISOString().split('T')[0];
@@ -375,7 +429,6 @@ export default function App() {
     }
   };
 
-  // --- BILLING FUNCTIONS ---
   const addToCart = (product: Product, variant: Variant) => {
     if (variant.stock <= 0) {
       alert(`${product.name} (${variant.label}) ka stock khatam hai!`);
@@ -538,11 +591,11 @@ export default function App() {
     alert('Items wapas stock mein add ho gaye hain!');
   };
 
-  // --- AI FEATURE 1: BOLKAR HISAAB (VOICE-TO-ENTRY + CONFIRMATION) ---
+  // --- AI FEATURE 1: BOLKAR HISAAB (WITH OFFLINE SMART FALLBACK) ---
   const startVoiceRecording = () => {
     const SpeechRecognition = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
     if (!SpeechRecognition) {
-      alert('Aapke browser mein direct mic support nahi hai, neeche box mein type karke test karein!');
+      alert('Is browser mein direct mic support nahi hai, neeche box mein type karke "Check" dabayein!');
       return;
     }
     const recognition = new SpeechRecognition();
@@ -564,45 +617,30 @@ export default function App() {
 
   const parseVoiceWithGemini = async (spokenText: string) => {
     if (!spokenText.trim()) return;
-    if (!geminiKey) {
-      setShowKeyModal(true);
-      return;
-    }
     setVoiceLoading(true);
     setVoiceParsed(null);
+    setVoiceNote('');
+
+    // If no API key, use smart offline parser directly
+    if (!geminiKey) {
+      const fallback = offlineFallbackParse(spokenText);
+      setVoiceParsed(fallback);
+      setVoiceNote('Offline Smart Mode se samjha gaya (AI Key lagane par aur accurate hoga)');
+      setVoiceLoading(false);
+      return;
+    }
 
     const inventoryContext = products
-      .map((p) => `${p.name} (Variants: ${p.variants.map((v) => `${v.label} ₹${v.sellingPrice}`).join(', ')})`)
+      .map((p) => `${p.name} (${p.variants.map((v) => `${v.label} ₹${v.sellingPrice}`).join(', ')})`)
       .join('; ');
 
-    const prompt = `You are an Indian shopkeeper assistant. Parse this Hindi/Hinglish voice entry into JSON:
-Voice text: "${spokenText}"
-Available Shop Inventory: [${inventoryContext}]
-
-Return ONLY valid JSON (no markdown) with exact keys:
-{
-  "type": "udhaar" | "sale" | "expense",
-  "name": "Customer name or Product name or Expense title",
-  "variantLabel": "Size/variant if applicable else empty string",
-  "qty": number (default 1),
-  "amount": number (total rupees)
-}`;
+    const prompt = `Parse this Indian shopkeeper Hindi/Hinglish voice note into JSON:
+Text: "${spokenText}"
+Inventory: [${inventoryContext}]
+Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item or expense name", "variantLabel": "size if mentioned else empty", "qty": 1, "amount": number}`;
 
     try {
-      const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent?key=${geminiKey}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            contents: [{ parts: [{ text: prompt }] }],
-          }),
-        }
-      );
-      const data = await res.json();
-      const rawReply = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-      const cleanJson = rawReply.replace(/```json|```/g, '').trim();
-      const parsed = JSON.parse(cleanJson);
+      const parsed = await callGeminiAPI(geminiKey, [{ text: prompt }]);
       setVoiceParsed({
         type: parsed.type || 'udhaar',
         name: parsed.name || '',
@@ -611,8 +649,11 @@ Return ONLY valid JSON (no markdown) with exact keys:
         amount: Number(parsed.amount) || 0,
         rawText: spokenText,
       });
-    } catch (err) {
-      alert('AI samajh nahi paya. Kripya apni Gemini API Key check karein ya dobara bolein.');
+    } catch (err: any) {
+      // Automatic fallback so user never gets stuck!
+      const fallback = offlineFallbackParse(spokenText);
+      setVoiceParsed(fallback);
+      setVoiceNote(`AI Note (${err?.message || 'Offline'}): Smart Offline mode se fill kiya gaya hai, kripya check karein.`);
     } finally {
       setVoiceLoading(false);
     }
@@ -638,7 +679,6 @@ Return ONLY valid JSON (no markdown) with exact keys:
       ]);
       alert(`✓ ₹${voiceParsed.amount} Kharcha save ho gaya!`);
     } else if (voiceParsed.type === 'sale') {
-      // Try matching product & variant in stock
       let matchedProdId = 'voice-sale';
       let matchedVarId = 'direct';
       let purchasePrice = 0;
@@ -649,10 +689,7 @@ Return ONLY valid JSON (no markdown) with exact keys:
           return {
             ...p,
             variants: p.variants.map((v) => {
-              if (
-                !voiceParsed.variantLabel ||
-                v.label.toLowerCase().includes(voiceParsed.variantLabel.toLowerCase())
-              ) {
+              if (!voiceParsed.variantLabel || v.label.toLowerCase().includes(voiceParsed.variantLabel.toLowerCase())) {
                 matchedVarId = v.id;
                 purchasePrice = v.purchasePrice;
                 return { ...v, stock: Math.max(0, v.stock - voiceParsed.qty), lastSoldDate: todayIso };
@@ -695,7 +732,7 @@ Return ONLY valid JSON (no markdown) with exact keys:
     setShowVoiceModal(false);
   };
 
-  // --- AI FEATURE 2: PARCHA / BILL SCAN (OCR + PRICE CHANGE ALERT) ---
+  // --- AI FEATURE 2: PARCHA / BILL SCAN ---
   const handleOcrBillUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -710,46 +747,17 @@ Return ONLY valid JSON (no markdown) with exact keys:
       setOcrItems([]);
 
       const base64Pure = base64DataUrl.split(',')[1];
-      const prompt = `Extract all items from this Indian wholesale shop bill (kachha or pakka parcha).
-Return ONLY valid JSON (no markdown) with this structure:
-{
-  "dealerName": "Dealer/Shop name if visible else Wholesaler",
-  "items": [
-    {
-      "name": "Item name",
-      "variantLabel": "Size or pack like Size 8, XL, 1kg, or Standard",
-      "qty": number,
-      "purchasePrice": number (per unit price)
-    }
-  ]
-}`;
+      const prompt = `Extract all items from this Indian wholesale shop bill into JSON:
+{"dealerName": "Dealer name", "items": [{"name": "Item name", "variantLabel": "Size or Standard", "qty": 1, "purchasePrice": 100}]}`;
 
       try {
-        const res = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent?key=${geminiKey}`,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              contents: [
-                {
-                  parts: [
-                    { text: prompt },
-                    { inline_data: { mime_type: 'image/jpeg', data: base64Pure } },
-                  ],
-                },
-              ],
-            }),
-          }
-        );
-        const data = await res.json();
-        const rawReply = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-        const cleanJson = rawReply.replace(/```json|```/g, '').trim();
-        const parsed = JSON.parse(cleanJson);
+        const parsed = await callGeminiAPI(geminiKey, [
+          { text: prompt },
+          { inline_data: { mime_type: 'image/jpeg', data: base64Pure } },
+        ]);
 
         setOcrDealerName(parsed.dealerName || 'Wholesaler');
         const mappedItems: ScannedBillItem[] = (parsed.items || []).map((item: any) => {
-          // Check if item exists in inventory to compare old purchasePrice
           let oldPrice: number | null = null;
           let existingSellPrice = Math.round(Number(item.purchasePrice) * 1.25);
 
@@ -779,8 +787,8 @@ Return ONLY valid JSON (no markdown) with this structure:
         });
 
         setOcrItems(mappedItems);
-      } catch (err) {
-        alert('Bill read karne mein dikkat aayi. Kripya saaf photo khinchein ya API Key check karein.');
+      } catch (err: any) {
+        alert(`Parcha Scan Error: ${err?.message || 'Kripya API Key ya Internet check karein'}`);
       } finally {
         setOcrLoading(false);
       }
@@ -791,7 +799,6 @@ Return ONLY valid JSON (no markdown) with this structure:
     const totalBillAmt = ocrItems.reduce((s, i) => s + i.newPurchasePrice * i.qty, 0);
     const todayIso = new Date().toISOString().split('T')[0];
 
-    // 1. Save to Wholesaler Khata with photo
     const newWholesalerEntry: WholesalerEntry = {
       id: Date.now().toString(),
       dealerName: ocrDealerName.trim() || 'Wholesaler',
@@ -803,7 +810,6 @@ Return ONLY valid JSON (no markdown) with this structure:
     };
     setWholesalers([newWholesalerEntry, ...wholesalers]);
 
-    // 2. Update Stock for confirmed items
     let updatedProducts = [...products];
     ocrItems.forEach((scanned) => {
       if (!scanned.addToStock) return;
@@ -945,7 +951,6 @@ Return ONLY valid JSON (no markdown) with this structure:
     setShowExpenseModal(false);
   };
 
-  // Alerts & Daily Galla Calculations
   const lowStockAlerts: { productName: string; variantLabel: string; stock: number }[] = [];
   const deadStockItems: { productName: string; variantLabel: string; stock: number; days: number }[] = [];
 
@@ -972,7 +977,6 @@ Return ONLY valid JSON (no markdown) with this structure:
   const todayExpenseTotal = todaysExpenses.reduce((s, e) => s + e.amount, 0);
   const todayNetProfit = todayGrossProfit - todayExpenseTotal;
 
-  // --- ONBOARDING SCREEN ---
   if (!shop) {
     return (
       <div className="min-h-screen bg-slate-100 flex items-center justify-center p-4 font-sans">
@@ -1124,7 +1128,7 @@ Return ONLY valid JSON (no markdown) with this structure:
         </div>
       </div>
 
-      {/* ================= TAB 1: 2-TAP QUICK BILLING ================= */}
+      {/* TAB 1: BILLING */}
       {activeTab === 'billing' && (
         <div className="p-3 space-y-3">
           <div className="flex gap-2">
@@ -1236,7 +1240,7 @@ Return ONLY valid JSON (no markdown) with this structure:
         </div>
       )}
 
-      {/* ================= TAB 2: SMART INVENTORY ================= */}
+      {/* TAB 2: STOCK */}
       {activeTab === 'stock' && (
         <div className="space-y-3">
           {lowStockAlerts.length > 0 && (
@@ -1357,7 +1361,7 @@ Return ONLY valid JSON (no markdown) with this structure:
         </div>
       )}
 
-      {/* ================= TAB 3: KHATA (CUSTOMER + WHOLESALER + AI OCR) ================= */}
+      {/* TAB 3: KHATA */}
       {activeTab === 'khata' && (
         <div className="p-3 space-y-3">
           <div className="grid grid-cols-2 bg-white p-1 rounded-xl border">
@@ -1465,7 +1469,6 @@ Return ONLY valid JSON (no markdown) with this structure:
                   </button>
                 </div>
 
-                {/* AI PARCHA SCAN TRIGGER BUTTON */}
                 <button
                   onClick={() => setShowOcrModal(true)}
                   className="w-full bg-gradient-to-r from-indigo-600 to-purple-600 text-white font-bold py-2.5 px-4 rounded-xl shadow flex items-center justify-center gap-2 text-xs"
@@ -1513,7 +1516,7 @@ Return ONLY valid JSON (no markdown) with this structure:
         </div>
       )}
 
-      {/* ================= TAB 4: DAILY GALLA & PROFIT/LOSS ================= */}
+      {/* TAB 4: GALLA */}
       {activeTab === 'galla' && (
         <div className="p-3 space-y-3">
           {isStaffMode ? (
@@ -1587,11 +1590,12 @@ Return ONLY valid JSON (no markdown) with this structure:
         </div>
       )}
 
-      {/* FLOATING BOLKAR HISAAB (VOICE AI) BUTTON */}
+      {/* FLOATING BOLKAR HISAAB BUTTON */}
       <button
         onClick={() => {
           setVoiceParsed(null);
           setVoiceTranscript('');
+          setVoiceNote('');
           setShowVoiceModal(true);
         }}
         className="fixed bottom-16 right-4 bg-gradient-to-r from-purple-600 to-indigo-600 text-white px-4 py-3 rounded-full shadow-lg flex items-center gap-2 font-bold text-xs z-40 hover:scale-105 transition"
@@ -1599,9 +1603,7 @@ Return ONLY valid JSON (no markdown) with this structure:
         <Mic className="w-4 h-4" /> Bolkar Hisaab
       </button>
 
-      {/* ================= MODALS ================= */}
-
-      {/* 1. GEMINI API KEY MODAL */}
+      {/* MODALS */}
       {showKeyModal && (
         <div className="fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-4">
           <div className="bg-white w-full max-w-sm rounded-2xl p-4 space-y-3">
@@ -1614,10 +1616,10 @@ Return ONLY valid JSON (no markdown) with this structure:
               </button>
             </div>
             <p className="text-xs text-slate-600">
-              Bolkar Hisaab aur Parcha Scan chalane ke liye apni free Google AI Studio key yahan paste karein:
+              Google AI Studio key yahan paste karein (AIzaSy...):
             </p>
             <input
-              type="password"
+              type="text"
               placeholder="AIzaSy..."
               defaultValue={geminiKey}
               id="gemini-key-input"
@@ -1636,7 +1638,6 @@ Return ONLY valid JSON (no markdown) with this structure:
         </div>
       )}
 
-      {/* 2. BOLKAR HISAAB (VOICE-TO-ENTRY + CONFIRMATION CARD) MODAL */}
       {showVoiceModal && (
         <div className="fixed inset-0 bg-black/60 z-50 flex items-end sm:items-center justify-center p-3">
           <div className="bg-white w-full max-w-md rounded-2xl p-4 space-y-3">
@@ -1661,15 +1662,12 @@ Return ONLY valid JSON (no markdown) with this structure:
               <p className="text-xs font-semibold text-slate-600 mt-2">
                 {isListening ? 'Sun raha hoon... Boliye!' : 'Mic dabakar bolein (Ya neeche type karein)'}
               </p>
-              <p className="text-[11px] text-slate-400 mt-0.5">
-                Example: "Ramesh ke 250 udhaar likh do" ya "Puma 8 number 1 bik gaya"
-              </p>
             </div>
 
             <div className="flex gap-2">
               <input
                 type="text"
-                placeholder="Yahan bolne ke baad text dikhega..."
+                placeholder="Jaise: Rahul ke 250 udhaar likh do"
                 value={voiceTranscript}
                 onChange={(e) => setVoiceTranscript(e.target.value)}
                 className="flex-1 border rounded-xl px-3 py-2 text-xs"
@@ -1683,12 +1681,11 @@ Return ONLY valid JSON (no markdown) with this structure:
               </button>
             </div>
 
-            {/* MANDATORY CONFIRMATION CARD */}
             {voiceParsed && (
               <div className="bg-amber-50 border-2 border-amber-300 rounded-2xl p-3.5 space-y-2.5">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-extrabold text-amber-900 flex items-center gap-1">
-                    <Edit3 className="w-3.5 h-3.5" /> Confirmation: Kya yeh entry sahi hai?
+                    <Edit3 className="w-3.5 h-3.5" /> Confirmation: Kya yeh sahi hai?
                   </span>
                   <select
                     value={voiceParsed.type}
@@ -1700,6 +1697,8 @@ Return ONLY valid JSON (no markdown) with this structure:
                     <option value="expense">💸 Kharcha</option>
                   </select>
                 </div>
+
+                {voiceNote && <p className="text-[10px] text-amber-800">{voiceNote}</p>}
 
                 <div className="grid grid-cols-2 gap-2 text-xs">
                   <div>
@@ -1765,7 +1764,6 @@ Return ONLY valid JSON (no markdown) with this structure:
         </div>
       )}
 
-      {/* 3. AI PARCHA SCAN (OCR + EDITABLE TABLE + RATE CHANGE ALERT) MODAL */}
       {showOcrModal && (
         <div className="fixed inset-0 bg-black/60 z-50 flex items-end sm:items-center justify-center p-2">
           <div className="bg-white w-full max-w-md rounded-2xl p-4 max-h-[92vh] overflow-y-auto space-y-3">
@@ -1798,10 +1796,6 @@ Return ONLY valid JSON (no markdown) with this structure:
                   />
                 </div>
 
-                <div className="text-[11px] font-bold text-slate-700">
-                  Editable Table (Check karein aur edit karein):
-                </div>
-
                 <div className="space-y-2">
                   {ocrItems.map((item, idx) => {
                     const priceDiff =
@@ -1831,7 +1825,6 @@ Return ONLY valid JSON (no markdown) with this structure:
                           />
                         </div>
 
-                        {/* Rate Change Alert or New Item Badge */}
                         {priceDiff !== null && priceDiff !== 0 && (
                           <div
                             className={`px-2 py-1 rounded-lg text-[11px] font-bold flex items-center gap-1 ${
@@ -1921,7 +1914,6 @@ Return ONLY valid JSON (no markdown) with this structure:
         </div>
       )}
 
-      {/* 4. SIZE / RATE POPUP FOR BILLING */}
       {selectedProductForVariant && (
         <div className="fixed inset-0 bg-black/60 z-50 flex items-end sm:items-center justify-center p-3">
           <div className="bg-white w-full max-w-md rounded-2xl p-4">
@@ -1958,7 +1950,6 @@ Return ONLY valid JSON (no markdown) with this structure:
         </div>
       )}
 
-      {/* 5. DIRECT AMOUNT MODAL */}
       {showDirectAmountModal && (
         <div className="fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-4">
           <div className="bg-white w-full max-w-sm rounded-2xl p-4">
@@ -1993,7 +1984,6 @@ Return ONLY valid JSON (no markdown) with this structure:
         </div>
       )}
 
-      {/* 6. CHECKOUT MODAL */}
       {showCheckoutModal && (
         <div className="fixed inset-0 bg-black/60 z-50 flex items-end sm:items-center justify-center p-3">
           <div className="bg-white w-full max-w-md rounded-2xl p-4 max-h-[90vh] overflow-y-auto">
@@ -2077,7 +2067,6 @@ Return ONLY valid JSON (no markdown) with this structure:
         </div>
       )}
 
-      {/* 7. RECEIPT SHARE MODAL */}
       {completedBill && (
         <div className="fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-4">
           <div className="bg-white w-full max-w-sm rounded-2xl p-5 text-center space-y-3">
@@ -2109,7 +2098,6 @@ Return ONLY valid JSON (no markdown) with this structure:
         </div>
       )}
 
-      {/* 8. PAST BILLS MODAL */}
       {showPastBillsModal && (
         <div className="fixed inset-0 bg-black/60 z-50 flex items-end sm:items-center justify-center p-3">
           <div className="bg-white w-full max-w-md rounded-2xl p-4 max-h-[85vh] overflow-y-auto">
@@ -2154,7 +2142,6 @@ Return ONLY valid JSON (no markdown) with this structure:
         </div>
       )}
 
-      {/* 9. MANUAL UDHAAR MODAL */}
       {showAddUdhaarModal && (
         <div className="fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-4">
           <div className="bg-white w-full max-w-sm rounded-2xl p-4">
@@ -2196,7 +2183,6 @@ Return ONLY valid JSON (no markdown) with this structure:
         </div>
       )}
 
-      {/* 10. WHOLESALER MANUAL BILL MODAL */}
       {showAddWholesalerModal && (
         <div className="fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-4">
           <div className="bg-white w-full max-w-sm rounded-2xl p-4">
@@ -2269,7 +2255,6 @@ Return ONLY valid JSON (no markdown) with this structure:
         </div>
       )}
 
-      {/* 11. VIEW SAVED WHOLESALER BILL PHOTO */}
       {viewBillPhoto && (
         <div className="fixed inset-0 bg-black/80 z-50 flex items-center justify-center p-4" onClick={() => setViewBillPhoto(null)}>
           <div className="bg-white p-2 rounded-2xl max-w-sm w-full">
@@ -2279,7 +2264,6 @@ Return ONLY valid JSON (no markdown) with this structure:
         </div>
       )}
 
-      {/* 12. EXPENSE MODAL */}
       {showExpenseModal && (
         <div className="fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-4">
           <div className="bg-white w-full max-w-sm rounded-2xl p-4">
@@ -2314,7 +2298,6 @@ Return ONLY valid JSON (no markdown) with this structure:
         </div>
       )}
 
-      {/* 13. ADD PRODUCT MODAL */}
       {showAddModal && (
         <div className="fixed inset-0 bg-black/60 z-50 flex items-end sm:items-center justify-center p-2">
           <div className="bg-white w-full max-w-md rounded-2xl p-4 max-h-[90vh] overflow-y-auto">
@@ -2438,7 +2421,7 @@ Return ONLY valid JSON (no markdown) with this structure:
         </div>
       )}
 
-      {/* 4-TAB BOTTOM NAVIGATION BAR */}
+      {/* 4-TAB BOTTOM NAVIGATION */}
       <div className="fixed bottom-0 left-0 right-0 max-w-md mx-auto bg-white border-t border-slate-200 grid grid-cols-4 py-1.5 z-40">
         <button
           onClick={() => setActiveTab('billing')}
