@@ -140,12 +140,12 @@ async function callSecureAI(parts: any[]) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ parts }),
   });
-  if (!res.ok) {
-    throw new Error('Server AI error');
-  }
   const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error || `Server error ${res.status}`);
+  }
   if (data?.result) return data.result;
-  throw new Error('Invalid AI response');
+  throw new Error('AI se koi jawab nahi aaya');
 }
 
 function offlineFallbackParse(text: string): VoiceParsedAction {
@@ -904,18 +904,39 @@ export default function App() {
     }
     const recognition = new SpeechRecognition();
     recognition.lang = 'hi-IN';
-    recognition.interimResults = false;
+    recognition.interimResults = true;
+    recognition.maxAlternatives = 1;
     setIsListening(true);
+    let finalSpoken = '';
+
     recognition.onresult = (event: any) => {
-      const spoken = event.results[0][0].transcript;
-      setVoiceTranscript(spoken);
-      setIsListening(false);
-      parseVoiceWithGemini(spoken);
+      let current = '';
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        current += event.results[i][0].transcript;
+      }
+      setVoiceTranscript(current);
+      if (event.results[event.results.length - 1].isFinal) {
+        finalSpoken = current;
+      }
     };
-    recognition.onerror = () => {
+
+    recognition.onend = () => {
       setIsListening(false);
-      alert('Awaaz saaf nahi sunayi di, kripya dobara bolein ya type karein.');
+      const textToProcess = finalSpoken || voiceTranscript;
+      if (textToProcess.trim()) {
+        parseVoiceWithGemini(textToProcess);
+      }
     };
+
+    recognition.onerror = (e: any) => {
+      setIsListening(false);
+      if (e.error === 'not-allowed') {
+        alert('Browser mein Mic ki permission block hai! Address bar ke lock icon se Mic Allow karein.');
+      } else {
+        alert(`Mic Error (${e.error}): Dobara mic dabayein ya neeche type karein.`);
+      }
+    };
+
     recognition.start();
   };
 
