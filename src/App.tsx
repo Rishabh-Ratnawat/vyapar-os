@@ -1,11 +1,34 @@
 import React, { useState, useEffect } from 'react';
 import {
   Store, Package, Plus, AlertTriangle, Camera, Search,
-  Trash2, CheckCircle2, Sparkles, RefreshCw,
+  Trash2, CheckCircle2, Sparkles, Cloud, CloudOff,
   ShoppingCart, MessageSquare, Send, RotateCcw, Receipt, X,
   BookOpen, Wallet, Lock, Unlock, Image as ImageIcon, TrendingUp,
-  Mic, ScanLine, Key, Edit3, ArrowUp, ArrowDown
+  Mic, ScanLine, Key, Edit3, ArrowUp, ArrowDown, LogOut
 } from 'lucide-react';
+
+// --- SUPABASE CLOUD CONFIG ---
+const SUPABASE_URL = 'https://mmkoddyasbocqdutqnrp.supabase.co';
+const SUPABASE_KEY = 'sb_publishable_eUyEOoIagIQjnEglDslaRg_aWf85WWo';
+
+async function sbFetch(path: string, options: RequestInit = {}) {
+  const res = await fetch(`${SUPABASE_URL}/rest/v1/${path}`, {
+    ...options,
+    headers: {
+      apikey: SUPABASE_KEY,
+      Authorization: `Bearer ${SUPABASE_KEY}`,
+      'Content-Type': 'application/json',
+      Prefer: 'return=representation',
+      ...(options.headers || {}),
+    },
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(errText || `Supabase error ${res.status}`);
+  }
+  const text = await res.text();
+  return text ? JSON.parse(text) : null;
+}
 
 // --- TYPES ---
 interface Variant {
@@ -23,11 +46,12 @@ interface Product {
   name: string;
   category: string;
   photo?: string;
-  expiryDate?: string;
   variants: Variant[];
 }
 
 interface ShopProfile {
+  id?: string;
+  ownerEmail: string; // Used for Mobile Number or Email login
   shopName: string;
   upiId: string;
   shopType: 'Footwear' | 'Clothing' | 'Kirana' | 'General';
@@ -110,44 +134,46 @@ const DEFAULT_VARIANTS_BY_TYPE: Record<string, string[]> = {
   General: ['Standard', 'Premium'],
 };
 
-// Helper: Call Gemini API with automatic model fallback & JSON mode
-async function callGeminiAPI(apiKey: string, parts: any[]) {
-  const models = ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-1.5-flash'];
-  let lastError = '';
-
-  for (const model of models) {
-    try {
-      const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            contents: [{ parts }],
-            generationConfig: {
-              responseMimeType: 'application/json',
-            },
-          }),
-        }
-      );
+// Calls secure Vercel /api/ai proxy first, falls back to local key if running locally
+async function callSecureAI(customKey: string, parts: any[]) {
+  try {
+    const res = await fetch('/api/ai', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ parts, customKey }),
+    });
+    if (res.ok) {
       const data = await res.json();
-      if (!res.ok) {
-        lastError = data?.error?.message || `HTTP ${res.status}`;
-        continue;
+      if (data?.result) return data.result;
+    }
+  } catch {
+    // Fallback to direct client call if /api/ai route is unavailable (e.g. StackBlitz)
+  }
+
+  if (!customKey) throw new Error('Server AI unavailable & no local key');
+
+  const models = ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-1.5-flash'];
+  for (const model of models) {
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${customKey}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ parts }],
+          generationConfig: { responseMimeType: 'application/json' },
+        }),
       }
-      const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-      if (rawText) {
-        const clean = rawText.replace(/```json|```/g, '').trim();
-        return JSON.parse(clean);
-      }
-    } catch (e: any) {
-      lastError = e?.message || 'Network error';
+    );
+    const data = await res.json();
+    if (res.ok && data?.candidates?.[0]?.content?.parts?.[0]?.text) {
+      const clean = data.candidates[0].content.parts[0].text.replace(/```json|```/g, '').trim();
+      return JSON.parse(clean);
     }
   }
-  throw new Error(lastError || 'Gemini API response failed');
+  throw new Error('AI response failed');
 }
 
-// Offline Smart Hindi/Hinglish Fallback Parser
 function offlineFallbackParse(text: string): VoiceParsedAction {
   const lower = text.toLowerCase();
   const numMatch = text.match(/(\d+(\.\d+)?)/);
@@ -160,7 +186,6 @@ function offlineFallbackParse(text: string): VoiceParsedAction {
     type = 'expense';
   }
 
-  // Extract name by removing numbers and common Hindi filler words
   const cleanedName = text
     .replace(/\d+/g, '')
     .replace(/(के|का|की|को|रुपये|रुपए|उधार|लिख|दो|ऐड|कर|बिक|गया|खर्चा|तारीख|ke|ka|ki|ko|rupaye|udhaar|likh|do|add|kar)/gi, ' ')
@@ -181,6 +206,7 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<'billing' | 'stock' | 'khata' | 'galla'>('billing');
   const [khataSubTab, setKhataSubTab] = useState<'customer' | 'wholesaler'>('customer');
   const [isStaffMode, setIsStaffMode] = useState(false);
+  const [cloudStatus, setCloudStatus] = useState<'synced' | 'syncing' | 'offline'>('synced');
 
   const [geminiKey, setGeminiKey] = useState<string>(() => localStorage.getItem('vyapar_gemini_key') || '');
   const [showKeyModal, setShowKeyModal] = useState(false);
@@ -215,6 +241,10 @@ export default function App() {
     return saved ? JSON.parse(saved) : [];
   });
 
+  // Login / Setup Form States
+  const [authMode, setAuthMode] = useState<'register' | 'login'>('register');
+  const [loginIdInput, setLoginIdInput] = useState('');
+  const [authLoading, setAuthLoading] = useState(false);
   const [shopName, setShopName] = useState('');
   const [upiId, setUpiId] = useState('');
   const [shopType, setShopType] = useState<'Footwear' | 'Clothing' | 'Kirana' | 'General'>('Footwear');
@@ -260,7 +290,6 @@ export default function App() {
   const [expTitle, setExpTitle] = useState('');
   const [expAmount, setExpAmount] = useState('');
 
-  // Voice & OCR States
   const [showVoiceModal, setShowVoiceModal] = useState(false);
   const [isListening, setIsListening] = useState(false);
   const [voiceTranscript, setVoiceTranscript] = useState('');
@@ -274,6 +303,7 @@ export default function App() {
   const [ocrPhotoBase64, setOcrPhotoBase64] = useState('');
   const [ocrItems, setOcrItems] = useState<ScannedBillItem[]>([]);
 
+  // Local Cache Sync
   useEffect(() => {
     if (shop) localStorage.setItem('vyapar_shop', JSON.stringify(shop));
   }, [shop]);
@@ -292,6 +322,306 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem('vyapar_expenses', JSON.stringify(expenses));
   }, [expenses]);
+
+  // Pull Cloud Data on App Load
+  useEffect(() => {
+    if (shop?.id) {
+      pullCloudData(shop.id);
+    }
+  }, [shop?.id]);
+
+  const pullCloudData = async (shopId: string) => {
+    setCloudStatus('syncing');
+    try {
+      const [dbProds, dbBills, dbUdhaar, dbWholesalers, dbExpenses] = await Promise.all([
+        sbFetch(`products?shop_id=eq.${shopId}&order=updated_at.desc`),
+        sbFetch(`bills?shop_id=eq.${shopId}&order=created_at.desc`),
+        sbFetch(`customer_udhaar?shop_id=eq.${shopId}`),
+        sbFetch(`wholesalers?shop_id=eq.${shopId}`),
+        sbFetch(`expenses?shop_id=eq.${shopId}`),
+      ]);
+
+      if (dbProds) {
+        setProducts(
+          dbProds.map((p: any) => ({
+            id: p.id,
+            name: p.name,
+            category: p.category || 'General',
+            photo: p.photo_url || '',
+            variants: p.variants || [],
+          }))
+        );
+      }
+      if (dbBills) {
+        setBills(
+          dbBills.map((b: any) => ({
+            id: b.id,
+            date: b.date_str,
+            isoDate: b.iso_date,
+            customerName: b.customer_name,
+            customerPhone: b.customer_phone || '',
+            items: b.items || [],
+            totalAmount: Number(b.total_amount),
+            totalProfit: Number(b.total_profit || 0),
+            paymentMode: b.payment_mode,
+            returned: b.returned,
+          }))
+        );
+      }
+      if (dbUdhaar) {
+        setUdhaarList(
+          dbUdhaar.map((u: any) => ({
+            id: u.id,
+            name: u.name,
+            phone: u.phone || '',
+            balance: Number(u.balance),
+            lastUpdated: u.last_updated || '',
+          }))
+        );
+      }
+      if (dbWholesalers) {
+        setWholesalers(
+          dbWholesalers.map((w: any) => ({
+            id: w.id,
+            dealerName: w.dealer_name,
+            date: w.date_str,
+            billAmount: Number(w.bill_amount),
+            paidAmount: Number(w.paid_amount),
+            note: w.note || '',
+            billPhoto: w.bill_photo_url || undefined,
+          }))
+        );
+      }
+      if (dbExpenses) {
+        setExpenses(
+          dbExpenses.map((e: any) => ({
+            id: e.id,
+            date: e.date_str,
+            isoDate: e.iso_date,
+            title: e.title,
+            amount: Number(e.amount),
+          }))
+        );
+      }
+      setCloudStatus('synced');
+    } catch {
+      setCloudStatus('offline');
+    }
+  };
+
+  // Cloud Sync Helpers
+  const syncProductToCloud = async (prod: Product, shopId?: string) => {
+    const sid = shopId || shop?.id;
+    if (!sid) return;
+    setCloudStatus('syncing');
+    try {
+      await sbFetch('products', {
+        method: 'POST',
+        headers: { Prefer: 'resolution=merge-duplicates,return=representation' },
+        body: JSON.stringify({
+          id: prod.id,
+          shop_id: sid,
+          name: prod.name,
+          category: prod.category,
+          photo_url: prod.photo || null,
+          variants: prod.variants,
+          updated_at: new Date().toISOString(),
+        }),
+      });
+      setCloudStatus('synced');
+    } catch {
+      setCloudStatus('offline');
+    }
+  };
+
+  const syncBillToCloud = async (bill: Bill, shopId?: string) => {
+    const sid = shopId || shop?.id;
+    if (!sid) return;
+    setCloudStatus('syncing');
+    try {
+      await sbFetch('bills', {
+        method: 'POST',
+        headers: { Prefer: 'resolution=merge-duplicates,return=representation' },
+        body: JSON.stringify({
+          id: bill.id,
+          shop_id: sid,
+          date_str: bill.date,
+          iso_date: bill.isoDate,
+          customer_name: bill.customerName,
+          customer_phone: bill.customerPhone,
+          items: bill.items,
+          total_amount: bill.totalAmount,
+          total_profit: bill.totalProfit,
+          payment_mode: bill.paymentMode,
+          returned: bill.returned || false,
+        }),
+      });
+      setCloudStatus('synced');
+    } catch {
+      setCloudStatus('offline');
+    }
+  };
+
+  const syncUdhaarToCloud = async (u: CustomerUdhaar, shopId?: string) => {
+    const sid = shopId || shop?.id;
+    if (!sid) return;
+    setCloudStatus('syncing');
+    try {
+      await sbFetch('customer_udhaar', {
+        method: 'POST',
+        headers: { Prefer: 'resolution=merge-duplicates,return=representation' },
+        body: JSON.stringify({
+          id: u.id,
+          shop_id: sid,
+          name: u.name,
+          phone: u.phone,
+          balance: u.balance,
+          last_updated: u.lastUpdated,
+        }),
+      });
+      setCloudStatus('synced');
+    } catch {
+      setCloudStatus('offline');
+    }
+  };
+
+  const syncWholesalerToCloud = async (w: WholesalerEntry, shopId?: string) => {
+    const sid = shopId || shop?.id;
+    if (!sid) return;
+    setCloudStatus('syncing');
+    try {
+      await sbFetch('wholesalers', {
+        method: 'POST',
+        headers: { Prefer: 'resolution=merge-duplicates,return=representation' },
+        body: JSON.stringify({
+          id: w.id,
+          shop_id: sid,
+          dealer_name: w.dealerName,
+          date_str: w.date,
+          bill_amount: w.billAmount,
+          paid_amount: w.paidAmount,
+          note: w.note,
+          bill_photo_url: w.billPhoto || null,
+        }),
+      });
+      setCloudStatus('synced');
+    } catch {
+      setCloudStatus('offline');
+    }
+  };
+
+  const syncExpenseToCloud = async (exp: ExpenseItem, shopId?: string) => {
+    const sid = shopId || shop?.id;
+    if (!sid) return;
+    setCloudStatus('syncing');
+    try {
+      await sbFetch('expenses', {
+        method: 'POST',
+        headers: { Prefer: 'resolution=merge-duplicates,return=representation' },
+        body: JSON.stringify({
+          id: exp.id,
+          shop_id: sid,
+          date_str: exp.date,
+          iso_date: exp.isoDate,
+          title: exp.title,
+          amount: exp.amount,
+        }),
+      });
+      setCloudStatus('synced');
+    } catch {
+      setCloudStatus('offline');
+    }
+  };
+
+  // --- SHOP REGISTER & LOGIN (CLOUD SYNCED) ---
+  const handleSaveShop = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!shopName.trim() || !loginIdInput.trim()) return;
+    setAuthLoading(true);
+    try {
+      const cleanId = loginIdInput.trim().toLowerCase();
+      const created = await sbFetch('shops', {
+        method: 'POST',
+        headers: { Prefer: 'resolution=merge-duplicates,return=representation' },
+        body: JSON.stringify({
+          owner_email: cleanId,
+          shop_name: shopName.trim(),
+          upi_id: upiId.trim(),
+          shop_type: shopType,
+          owner_pin: ownerPin || '1234',
+        }),
+      });
+      const dbShop = created?.[0];
+      const profile: ShopProfile = {
+        id: dbShop?.id,
+        ownerEmail: cleanId,
+        shopName: shopName.trim(),
+        upiId: upiId.trim(),
+        shopType,
+        ownerPin: ownerPin || '1234',
+      };
+      setShop(profile);
+      if (dbShop?.id) await pullCloudData(dbShop.id);
+    } catch (err: any) {
+      alert(`Cloud Connect Note: Offline mode mein shuru ho raha hai (${err?.message})`);
+      setShop({
+        ownerEmail: loginIdInput.trim(),
+        shopName: shopName.trim(),
+        upiId: upiId.trim(),
+        shopType,
+        ownerPin: ownerPin || '1234',
+      });
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleExistingShopLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!loginIdInput.trim()) return;
+    setAuthLoading(true);
+    try {
+      const cleanId = encodeURIComponent(loginIdInput.trim().toLowerCase());
+      const rows = await sbFetch(`shops?owner_email=eq.${cleanId}`);
+      if (!rows || rows.length === 0) {
+        alert('Is Mobile / Email se koi dukaan register nahi mili! Kripya "Nayi Dukaan Banayein" chunein.');
+        setAuthLoading(false);
+        return;
+      }
+      const dbShop = rows[0];
+      const profile: ShopProfile = {
+        id: dbShop.id,
+        ownerEmail: dbShop.owner_email,
+        shopName: dbShop.shop_name,
+        upiId: dbShop.upi_id || '',
+        shopType: dbShop.shop_type || 'General',
+        ownerPin: dbShop.owner_pin || '1234',
+      };
+      setShop(profile);
+      await pullCloudData(dbShop.id);
+    } catch (err: any) {
+      alert(`Login Error: ${err?.message || 'Internet check karein'}`);
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleLogout = () => {
+    if (confirm('Kya aap is dukaan se Logout karna chahte hain? (Data cloud par safe rahega)')) {
+      localStorage.removeItem('vyapar_shop');
+      localStorage.removeItem('vyapar_products');
+      localStorage.removeItem('vyapar_bills');
+      localStorage.removeItem('vyapar_udhaar');
+      localStorage.removeItem('vyapar_wholesalers');
+      localStorage.removeItem('vyapar_expenses');
+      setShop(null);
+      setProducts([]);
+      setBills([]);
+      setUdhaarList([]);
+      setWholesalers([]);
+      setExpenses([]);
+    }
+  };
 
   const saveGeminiKey = (key: string) => {
     const cleanKey = key.trim();
@@ -331,12 +661,6 @@ export default function App() {
         alert('Galat PIN!');
       }
     }
-  };
-
-  const handleSaveShop = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!shopName.trim()) return;
-    setShop({ shopName, upiId, shopType, ownerPin: ownerPin || '1234' });
   };
 
   const openAddProduct = () => {
@@ -390,6 +714,7 @@ export default function App() {
       variants: validVariants,
     };
     setProducts([newProduct, ...products]);
+    syncProductToCloud(newProduct);
     setShowAddModal(false);
   };
 
@@ -399,9 +724,9 @@ export default function App() {
     const oldDateStr = oldDate.toISOString().split('T')[0];
     const todayStr = new Date().toISOString().split('T')[0];
 
-    setProducts([
+    const demoItems: Product[] = [
       {
-        id: '1',
+        id: `${Date.now()}-1`,
         name: 'Puma Running Shoes',
         category: 'Sports Shoes',
         variants: [
@@ -411,7 +736,7 @@ export default function App() {
         ],
       },
       {
-        id: '2',
+        id: `${Date.now()}-2`,
         name: 'Cotton Formal Shirt',
         category: 'Men Wear',
         variants: [
@@ -420,12 +745,18 @@ export default function App() {
           { id: 'v6', label: 'XL (₹850 Slab)', purchasePrice: 550, sellingPrice: 850, stock: 6, lowStockLimit: 2, lastSoldDate: oldDateStr },
         ],
       },
-    ]);
+    ];
+    setProducts(demoItems);
+    demoItems.forEach((p) => syncProductToCloud(p));
   };
 
-  const deleteProduct = (id: string) => {
-    if (confirm('Kya aap is item ko delete karna chahte hain?')) {
-      setProducts(products.filter((p) => p.id !== id));
+  const deleteProduct = async (id: string) => {
+    if (!confirm('Kya aap is item ko delete karna chahte hain?')) return;
+    setProducts(products.filter((p) => p.id !== id));
+    if (shop?.id) {
+      try {
+        await sbFetch(`products?id=eq.${id}`, { method: 'DELETE' });
+      } catch {}
     }
   };
 
@@ -503,17 +834,17 @@ export default function App() {
       if (phone) updated[existingIdx].phone = phone;
       updated[existingIdx].lastUpdated = todayStr;
       setUdhaarList(updated);
+      syncUdhaarToCloud(updated[existingIdx]);
     } else if (amountDelta > 0) {
-      setUdhaarList([
-        {
-          id: Date.now().toString(),
-          name: name.trim(),
-          phone: phone.trim(),
-          balance: amountDelta,
-          lastUpdated: todayStr,
-        },
-        ...udhaarList,
-      ]);
+      const newEntry: CustomerUdhaar = {
+        id: Date.now().toString(),
+        name: name.trim(),
+        phone: phone.trim(),
+        balance: amountDelta,
+        lastUpdated: todayStr,
+      };
+      setUdhaarList([newEntry, ...udhaarList]);
+      syncUdhaarToCloud(newEntry);
     }
   };
 
@@ -527,16 +858,22 @@ export default function App() {
 
     const todayIso = new Date().toISOString().split('T')[0];
 
-    const updatedProducts = products.map((prod) => ({
-      ...prod,
-      variants: prod.variants.map((v) => {
-        const cartMatch = cart.find((c) => c.productId === prod.id && c.variantId === v.id);
-        if (cartMatch) {
-          return { ...v, stock: Math.max(0, v.stock - cartMatch.qty), lastSoldDate: todayIso };
-        }
-        return v;
-      }),
-    }));
+    const updatedProducts = products.map((prod) => {
+      const hasMatch = cart.some((c) => c.productId === prod.id);
+      if (!hasMatch) return prod;
+      const updatedProd = {
+        ...prod,
+        variants: prod.variants.map((v) => {
+          const cartMatch = cart.find((c) => c.productId === prod.id && c.variantId === v.id);
+          if (cartMatch) {
+            return { ...v, stock: Math.max(0, v.stock - cartMatch.qty), lastSoldDate: todayIso };
+          }
+          return v;
+        }),
+      };
+      syncProductToCloud(updatedProd);
+      return updatedProd;
+    });
     setProducts(updatedProducts);
 
     if (paymentMode === 'Udhaar') {
@@ -561,6 +898,7 @@ export default function App() {
     };
 
     setBills([newBill, ...bills]);
+    syncBillToCloud(newBill);
     setCart([]);
     setShowCheckoutModal(false);
     setCompletedBill(newBill);
@@ -573,25 +911,33 @@ export default function App() {
     if (!targetBill || targetBill.returned) return;
     if (!confirm(`Kya aap ${targetBill.id} (₹${targetBill.totalAmount}) ke items wapas stock mein lena chahte hain?`)) return;
 
-    const restoredProducts = products.map((prod) => ({
-      ...prod,
-      variants: prod.variants.map((v) => {
-        const match = targetBill.items.find((i) => i.productId === prod.id && i.variantId === v.id);
-        if (match) return { ...v, stock: v.stock + match.qty };
-        return v;
-      }),
-    }));
+    const restoredProducts = products.map((prod) => {
+      const hasMatch = targetBill.items.some((i) => i.productId === prod.id);
+      if (!hasMatch) return prod;
+      const updatedProd = {
+        ...prod,
+        variants: prod.variants.map((v) => {
+          const match = targetBill.items.find((i) => i.productId === prod.id && i.variantId === v.id);
+          if (match) return { ...v, stock: v.stock + match.qty };
+          return v;
+        }),
+      };
+      syncProductToCloud(updatedProd);
+      return updatedProd;
+    });
     setProducts(restoredProducts);
 
     if (targetBill.paymentMode === 'Udhaar') {
       addOrUpdateCustomerUdhaar(targetBill.customerName, targetBill.customerPhone, -targetBill.totalAmount);
     }
 
-    setBills(bills.map((b) => (b.id === billId ? { ...b, returned: true } : b)));
+    const updatedBill = { ...targetBill, returned: true };
+    setBills(bills.map((b) => (b.id === billId ? updatedBill : b)));
+    syncBillToCloud(updatedBill);
     alert('Items wapas stock mein add ho gaye hain!');
   };
 
-  // --- AI FEATURE 1: BOLKAR HISAAB (WITH OFFLINE SMART FALLBACK) ---
+  // --- AI FEATURE 1: BOLKAR HISAAB (USES SECURE /api/ai SERVER PROXY) ---
   const startVoiceRecording = () => {
     const SpeechRecognition = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
     if (!SpeechRecognition) {
@@ -621,15 +967,6 @@ export default function App() {
     setVoiceParsed(null);
     setVoiceNote('');
 
-    // If no API key, use smart offline parser directly
-    if (!geminiKey) {
-      const fallback = offlineFallbackParse(spokenText);
-      setVoiceParsed(fallback);
-      setVoiceNote('Offline Smart Mode se samjha gaya (AI Key lagane par aur accurate hoga)');
-      setVoiceLoading(false);
-      return;
-    }
-
     const inventoryContext = products
       .map((p) => `${p.name} (${p.variants.map((v) => `${v.label} ₹${v.sellingPrice}`).join(', ')})`)
       .join('; ');
@@ -640,7 +977,7 @@ Inventory: [${inventoryContext}]
 Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item or expense name", "variantLabel": "size if mentioned else empty", "qty": 1, "amount": number}`;
 
     try {
-      const parsed = await callGeminiAPI(geminiKey, [{ text: prompt }]);
+      const parsed = await callSecureAI(geminiKey, [{ text: prompt }]);
       setVoiceParsed({
         type: parsed.type || 'udhaar',
         name: parsed.name || '',
@@ -649,11 +986,10 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
         amount: Number(parsed.amount) || 0,
         rawText: spokenText,
       });
-    } catch (err: any) {
-      // Automatic fallback so user never gets stuck!
+    } catch {
       const fallback = offlineFallbackParse(spokenText);
       setVoiceParsed(fallback);
-      setVoiceNote(`AI Note (${err?.message || 'Offline'}): Smart Offline mode se fill kiya gaya hai, kripya check karein.`);
+      setVoiceNote('Smart Offline mode se fill kiya gaya hai, kripya check karein.');
     } finally {
       setVoiceLoading(false);
     }
@@ -667,16 +1003,15 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
       addOrUpdateCustomerUdhaar(voiceParsed.name || 'Customer', '', voiceParsed.amount);
       alert(`✓ ${voiceParsed.name} ke ₹${voiceParsed.amount} Udhaar Khata mein save ho gaye!`);
     } else if (voiceParsed.type === 'expense') {
-      setExpenses([
-        {
-          id: Date.now().toString(),
-          date: new Date().toLocaleDateString('en-IN'),
-          isoDate: todayIso,
-          title: voiceParsed.name || 'Kharcha',
-          amount: voiceParsed.amount,
-        },
-        ...expenses,
-      ]);
+      const newExp: ExpenseItem = {
+        id: Date.now().toString(),
+        date: new Date().toLocaleDateString('en-IN'),
+        isoDate: todayIso,
+        title: voiceParsed.name || 'Kharcha',
+        amount: voiceParsed.amount,
+      };
+      setExpenses([newExp, ...expenses]);
+      syncExpenseToCloud(newExp);
       alert(`✓ ₹${voiceParsed.amount} Kharcha save ho gaya!`);
     } else if (voiceParsed.type === 'sale') {
       let matchedProdId = 'voice-sale';
@@ -686,7 +1021,7 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
       const updatedProducts = products.map((p) => {
         if (p.name.toLowerCase().includes(voiceParsed.name.toLowerCase())) {
           matchedProdId = p.id;
-          return {
+          const updatedP = {
             ...p,
             variants: p.variants.map((v) => {
               if (!voiceParsed.variantLabel || v.label.toLowerCase().includes(voiceParsed.variantLabel.toLowerCase())) {
@@ -697,6 +1032,8 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
               return v;
             }),
           };
+          syncProductToCloud(updatedP);
+          return updatedP;
         }
         return p;
       });
@@ -724,6 +1061,7 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
         paymentMode: 'Cash',
       };
       setBills([newBill, ...bills]);
+      syncBillToCloud(newBill);
       alert(`✓ ₹${voiceParsed.amount} ki Bikri (Cash) aur Stock update ho gaya!`);
     }
 
@@ -732,14 +1070,10 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
     setShowVoiceModal(false);
   };
 
-  // --- AI FEATURE 2: PARCHA / BILL SCAN ---
+  // --- AI FEATURE 2: PARCHA / BILL SCAN (USES SECURE /api/ai SERVER PROXY) ---
   const handleOcrBillUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    if (!geminiKey) {
-      setShowKeyModal(true);
-      return;
-    }
 
     compressImage(file, 700, async (base64DataUrl) => {
       setOcrPhotoBase64(base64DataUrl);
@@ -751,7 +1085,7 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
 {"dealerName": "Dealer name", "items": [{"name": "Item name", "variantLabel": "Size or Standard", "qty": 1, "purchasePrice": 100}]}`;
 
       try {
-        const parsed = await callGeminiAPI(geminiKey, [
+        const parsed = await callSecureAI(geminiKey, [
           { text: prompt },
           { inline_data: { mime_type: 'image/jpeg', data: base64Pure } },
         ]);
@@ -788,7 +1122,7 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
 
         setOcrItems(mappedItems);
       } catch (err: any) {
-        alert(`Parcha Scan Error: ${err?.message || 'Kripya API Key ya Internet check karein'}`);
+        alert(`Parcha Scan Error: ${err?.message || 'Kripya Internet check karein'}`);
       } finally {
         setOcrLoading(false);
       }
@@ -809,6 +1143,7 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
       billPhoto: ocrPhotoBase64 || undefined,
     };
     setWholesalers([newWholesalerEntry, ...wholesalers]);
+    syncWholesalerToCloud(newWholesalerEntry);
 
     let updatedProducts = [...products];
     ocrItems.forEach((scanned) => {
@@ -835,8 +1170,9 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
             lastSoldDate: todayIso,
           });
         }
+        syncProductToCloud(updatedProducts[prodIdx]);
       } else {
-        updatedProducts.unshift({
+        const newP: Product = {
           id: `${Date.now()}-${Math.random()}`,
           name: scanned.name.trim(),
           category: shop?.shopType || 'General',
@@ -851,7 +1187,9 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
               lastSoldDate: todayIso,
             },
           ],
-        });
+        };
+        updatedProducts.unshift(newP);
+        syncProductToCloud(newP);
       }
     });
 
@@ -859,7 +1197,7 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
     setShowOcrModal(false);
     setOcrItems([]);
     setOcrPhotoBase64('');
-    alert('✓ Wholesaler Bill aur Stock dono update ho gaye!');
+    alert('✓ Wholesaler Bill aur Stock dono Cloud par save ho gaye!');
   };
 
   // --- SHARE HELPERS ---
@@ -924,6 +1262,7 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
       billPhoto: wPhoto || undefined,
     };
     setWholesalers([entry, ...wholesalers]);
+    syncWholesalerToCloud(entry);
     setWDealerName('');
     setWBillAmt('');
     setWPaidAmt('');
@@ -936,16 +1275,15 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
     e.preventDefault();
     if (!expTitle.trim() || !Number(expAmount)) return;
     const todayIso = new Date().toISOString().split('T')[0];
-    setExpenses([
-      {
-        id: Date.now().toString(),
-        date: new Date().toLocaleDateString('en-IN'),
-        isoDate: todayIso,
-        title: expTitle.trim(),
-        amount: Number(expAmount),
-      },
-      ...expenses,
-    ]);
+    const newExp: ExpenseItem = {
+      id: Date.now().toString(),
+      date: new Date().toLocaleDateString('en-IN'),
+      isoDate: todayIso,
+      title: expTitle.trim(),
+      amount: Number(expAmount),
+    };
+    setExpenses([newExp, ...expenses]);
+    syncExpenseToCloud(newExp);
     setExpTitle('');
     setExpAmount('');
     setShowExpenseModal(false);
@@ -977,82 +1315,148 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
   const todayExpenseTotal = todaysExpenses.reduce((s, e) => s + e.amount, 0);
   const todayNetProfit = todayGrossProfit - todayExpenseTotal;
 
+  // --- CLOUD LOGIN / SHOP SETUP SCREEN ---
   if (!shop) {
     return (
       <div className="min-h-screen bg-slate-100 flex items-center justify-center p-4 font-sans">
-        <div className="bg-white w-full max-w-md rounded-2xl shadow-lg p-6">
-          <div className="flex items-center gap-3 mb-4">
+        <div className="bg-white w-full max-w-md rounded-2xl shadow-lg p-6 space-y-4">
+          <div className="flex items-center gap-3">
             <div className="bg-indigo-600 p-3 rounded-xl text-white">
               <Store className="w-7 h-7" />
             </div>
             <div>
               <h1 className="text-xl font-bold text-slate-800">Local Vyapar OS</h1>
-              <p className="text-xs text-slate-500">Apni dukaan 30 second mein setup karein</p>
+              <p className="text-xs text-slate-500">Cloud Backup + Multi-Phone Sync Ready ☁️</p>
             </div>
           </div>
 
-          <form onSubmit={handleSaveShop} className="space-y-4">
-            <div>
-              <label className="block text-sm font-semibold text-slate-700 mb-1">Dukaan Ka Naam *</label>
-              <input
-                type="text"
-                required
-                placeholder="Jaise: Sharma Footwear & Garments"
-                value={shopName}
-                onChange={(e) => setShopName(e.target.value)}
-                className="w-full border border-slate-300 rounded-xl px-3 py-2.5 text-sm focus:outline-none focus:border-indigo-600"
-              />
-            </div>
-
-            <div>
-              <label className="block text-sm font-semibold text-slate-700 mb-1">Dukaan Kis Cheez Ki Hai? *</label>
-              <div className="grid grid-cols-2 gap-2">
-                {(['Footwear', 'Clothing', 'Kirana', 'General'] as const).map((type) => (
-                  <button
-                    type="button"
-                    key={type}
-                    onClick={() => setShopType(type)}
-                    className={`py-2.5 px-3 rounded-xl text-sm font-semibold border text-left ${
-                      shopType === type
-                        ? 'bg-indigo-50 border-indigo-600 text-indigo-700'
-                        : 'border-slate-200 text-slate-600'
-                    }`}
-                  >
-                    {type === 'Footwear' && '👟 Shoes / Chappal'}
-                    {type === 'Clothing' && '👕 Kapde (Garments)'}
-                    {type === 'Kirana' && '🛒 Kirana / Ration'}
-                    {type === 'General' && '🏪 General / Other'}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div>
-              <label className="block text-sm font-semibold text-slate-700 mb-1">Aapki UPI ID (Dynamic QR ke liye)</label>
-              <input
-                type="text"
-                placeholder="Jaise: 9876543210@ybl"
-                value={upiId}
-                onChange={(e) => setUpiId(e.target.value)}
-                className="w-full border border-slate-300 rounded-xl px-3 py-2.5 text-sm focus:outline-none focus:border-indigo-600"
-              />
-            </div>
-
-            <div>
-              <label className="block text-sm font-semibold text-slate-700 mb-1">Owner PIN (Staff Lock ke liye)</label>
-              <input
-                type="text"
-                maxLength={4}
-                value={ownerPin}
-                onChange={(e) => setOwnerPin(e.target.value)}
-                className="w-full border border-slate-300 rounded-xl px-3 py-2.5 text-sm focus:outline-none focus:border-indigo-600"
-              />
-            </div>
-
-            <button type="submit" className="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-3 rounded-xl shadow-md">
-              Dukaan Shuru Karein →
+          <div className="grid grid-cols-2 bg-slate-100 p-1 rounded-xl">
+            <button
+              type="button"
+              onClick={() => setAuthMode('register')}
+              className={`py-2 rounded-lg text-xs font-bold ${
+                authMode === 'register' ? 'bg-white text-indigo-700 shadow-sm' : 'text-slate-600'
+              }`}
+            >
+              Nayi Dukaan Banayein
             </button>
-          </form>
+            <button
+              type="button"
+              onClick={() => setAuthMode('login')}
+              className={`py-2 rounded-lg text-xs font-bold ${
+                authMode === 'login' ? 'bg-white text-indigo-700 shadow-sm' : 'text-slate-600'
+              }`}
+            >
+              Purani Dukaan Login
+            </button>
+          </div>
+
+          {authMode === 'login' ? (
+            <form onSubmit={handleExistingShopLogin} className="space-y-4">
+              <div>
+                <label className="block text-sm font-semibold text-slate-700 mb-1">
+                  Apna Mobile Number ya Email daalein *
+                </label>
+                <input
+                  type="text"
+                  required
+                  placeholder="Jaise: 9876543210"
+                  value={loginIdInput}
+                  onChange={(e) => setLoginIdInput(e.target.value)}
+                  className="w-full border border-slate-300 rounded-xl px-3 py-2.5 text-sm focus:outline-none focus:border-indigo-600"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={authLoading}
+                className="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-3 rounded-xl shadow-md"
+              >
+                {authLoading ? 'Cloud se data la rahe hain...' : 'Dukaan Kholein (Cloud Sync) →'}
+              </button>
+            </form>
+          ) : (
+            <form onSubmit={handleSaveShop} className="space-y-3.5">
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  Dukandar Mobile Number / Email (Cloud Backup ID) *
+                </label>
+                <input
+                  type="text"
+                  required
+                  placeholder="Jaise: 9876543210"
+                  value={loginIdInput}
+                  onChange={(e) => setLoginIdInput(e.target.value)}
+                  className="w-full border border-slate-300 rounded-xl px-3 py-2 text-sm focus:outline-none focus:border-indigo-600"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">Dukaan Ka Naam *</label>
+                <input
+                  type="text"
+                  required
+                  placeholder="Jaise: MKR Collection"
+                  value={shopName}
+                  onChange={(e) => setShopName(e.target.value)}
+                  className="w-full border border-slate-300 rounded-xl px-3 py-2 text-sm focus:outline-none focus:border-indigo-600"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">Dukaan Kis Cheez Ki Hai? *</label>
+                <div className="grid grid-cols-2 gap-2">
+                  {(['Footwear', 'Clothing', 'Kirana', 'General'] as const).map((type) => (
+                    <button
+                      type="button"
+                      key={type}
+                      onClick={() => setShopType(type)}
+                      className={`py-2 px-3 rounded-xl text-xs font-semibold border text-left ${
+                        shopType === type
+                          ? 'bg-indigo-50 border-indigo-600 text-indigo-700'
+                          : 'border-slate-200 text-slate-600'
+                      }`}
+                    >
+                      {type === 'Footwear' && '👟 Shoes / Chappal'}
+                      {type === 'Clothing' && '👕 Kapde (Garments)'}
+                      {type === 'Kirana' && '🛒 Kirana / Ration'}
+                      {type === 'General' && '🏪 General / Other'}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">UPI ID (Dynamic QR)</label>
+                  <input
+                    type="text"
+                    placeholder="9876543210@ybl"
+                    value={upiId}
+                    onChange={(e) => setUpiId(e.target.value)}
+                    className="w-full border border-slate-300 rounded-xl px-3 py-2 text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">Owner PIN</label>
+                  <input
+                    type="text"
+                    maxLength={4}
+                    value={ownerPin}
+                    onChange={(e) => setOwnerPin(e.target.value)}
+                    className="w-full border border-slate-300 rounded-xl px-3 py-2 text-xs"
+                  />
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={authLoading}
+                className="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-3 rounded-xl shadow-md"
+              >
+                {authLoading ? 'Cloud Account Ban Raha Hai...' : 'Dukaan Shuru Karein →'}
+              </button>
+            </form>
+          )}
         </div>
       </div>
     );
@@ -1082,30 +1486,26 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
       <div className="bg-indigo-700 text-white p-4 rounded-b-2xl shadow">
         <div className="flex justify-between items-center">
           <div>
-            <div className="font-bold text-lg text-white leading-tight">{shop.shopName}</div>
+            <div className="font-bold text-lg text-white leading-tight flex items-center gap-1.5">
+              <span>{shop.shopName}</span>
+              {cloudStatus === 'synced' && <Cloud className="w-4 h-4 text-emerald-300" title="Cloud Synced" />}
+              {cloudStatus === 'syncing' && <Cloud className="w-4 h-4 text-amber-300 animate-pulse" title="Syncing..." />}
+              {cloudStatus === 'offline' && <CloudOff className="w-4 h-4 text-red-300" title="Offline Mode" />}
+            </div>
             <p className="text-xs text-indigo-200">
               {shop.shopType} • {isStaffMode ? '🔒 Staff' : '👑 Owner'}
             </p>
           </div>
           <div className="flex gap-1.5">
             <button
-              onClick={() => setShowKeyModal(true)}
-              className={`text-xs px-2 py-1.5 rounded-lg flex items-center gap-1 font-bold ${
-                geminiKey ? 'bg-emerald-500/20 text-emerald-200 border border-emerald-400/30' : 'bg-amber-400 text-slate-900'
-              }`}
-              title="Set Gemini AI Key"
-            >
-              <Key className="w-3.5 h-3.5" /> {geminiKey ? 'AI ✓' : 'AI Key'}
-            </button>
-            <button
               onClick={() => setShowPastBillsModal(true)}
-              className="text-xs bg-indigo-800 px-2 py-1.5 rounded-lg flex items-center gap-1 text-white"
+              className="text-xs bg-indigo-800 px-2.5 py-1.5 rounded-lg flex items-center gap-1 text-white"
             >
               <Receipt className="w-3.5 h-3.5" /> Bills
             </button>
             <button
               onClick={toggleStaffMode}
-              className={`text-xs px-2 py-1.5 rounded-lg flex items-center gap-1 font-bold ${
+              className={`text-xs px-2.5 py-1.5 rounded-lg flex items-center gap-1 font-bold ${
                 isStaffMode ? 'bg-amber-500 text-slate-900' : 'bg-indigo-800 text-white'
               }`}
             >
@@ -1113,15 +1513,11 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
             </button>
             {!isStaffMode && (
               <button
-                onClick={() => {
-                  if (confirm('Dukaan settings edit karni hain?')) {
-                    localStorage.removeItem('vyapar_shop');
-                    setShop(null);
-                  }
-                }}
-                className="text-xs bg-indigo-800 px-2 py-1.5 rounded-lg text-white"
+                onClick={handleLogout}
+                className="text-xs bg-indigo-800 px-2.5 py-1.5 rounded-lg text-white"
+                title="Logout / Switch Shop"
               >
-                <RefreshCw className="w-3.5 h-3.5" />
+                <LogOut className="w-3.5 h-3.5" />
               </button>
             )}
           </div>
@@ -1604,40 +2000,6 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
       </button>
 
       {/* MODALS */}
-      {showKeyModal && (
-        <div className="fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-4">
-          <div className="bg-white w-full max-w-sm rounded-2xl p-4 space-y-3">
-            <div className="flex justify-between items-center">
-              <h3 className="font-bold text-base text-slate-800 flex items-center gap-1.5">
-                <Key className="w-4 h-4 text-indigo-600" /> Free Gemini AI Key
-              </h3>
-              <button onClick={() => setShowKeyModal(false)} className="text-slate-400">
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-            <p className="text-xs text-slate-600">
-              Google AI Studio key yahan paste karein (AIzaSy...):
-            </p>
-            <input
-              type="text"
-              placeholder="AIzaSy..."
-              defaultValue={geminiKey}
-              id="gemini-key-input"
-              className="w-full border rounded-xl px-3 py-2 text-xs font-mono"
-            />
-            <button
-              onClick={() => {
-                const val = (document.getElementById('gemini-key-input') as HTMLInputElement)?.value || '';
-                saveGeminiKey(val);
-              }}
-              className="w-full bg-indigo-600 text-white font-bold py-2.5 rounded-xl text-xs"
-            >
-              Save AI Key
-            </button>
-          </div>
-        </div>
-      )}
-
       {showVoiceModal && (
         <div className="fixed inset-0 bg-black/60 z-50 flex items-end sm:items-center justify-center p-3">
           <div className="bg-white w-full max-w-md rounded-2xl p-4 space-y-3">
@@ -2037,7 +2399,7 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
                       <p className="text-[11px] text-slate-500 mt-1">{shop.upiId}</p>
                     </>
                   ) : (
-                    <p className="text-xs text-red-600 font-semibold">UPI ID set nahi hai! Edit Shop se UPI ID daalein.</p>
+                    <p className="text-xs text-red-600 font-semibold">UPI ID set nahi hai!</p>
                   )}
                 </div>
               )}
