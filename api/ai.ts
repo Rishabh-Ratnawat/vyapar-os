@@ -9,7 +9,12 @@ export default async function handler(req: any, res: any) {
   }
 
   const { parts } = req.body || {};
-  const models = ['gemini-3.8-flash', 'gemini-2.5-flash', 'gemini-2.5-flash-lite'];
+  const models = [
+    'gemini-3.5-flash-lite',
+    'gemini-3.8-flash',
+    'gemini-3-flash-preview',
+    'gemini-3.5-flash'
+  ];
   let lastError = '';
 
   for (const model of models) {
