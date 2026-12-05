@@ -1,12 +1,10 @@
 import React, { useState, useEffect, useRef } from 'react';
 import {
   ShoppingBag, Package, BookOpen, Wallet, Mic, Plus, Search,
-  AlertTriangle, CheckCircle2, ArrowUpRight, ArrowDownLeft,
-  Camera, Lock, Unlock, Send, Trash2, Store, X, IndianRupee,
+  CheckCircle2, Camera, Lock, Unlock, Send, Store, X, IndianRupee,
   RefreshCw, TrendingUp, Users, Truck, Sparkles, Edit3,
-  MessageSquare, RotateCcw, Image as ImageIcon, Check,
-  Cloud, CloudOff, LogOut, Smartphone, KeyRound, Eye, EyeOff,
-  Sun, Moon, CalendarClock, Receipt
+  RotateCcw, Check, Cloud, CloudOff, LogOut, Smartphone,
+  KeyRound, Eye, EyeOff, Sun, Moon, CalendarClock, Receipt
 } from 'lucide-react';
 
 // ==========================================
@@ -229,7 +227,7 @@ export default function App() {
   const [pinAction, setPinAction] = useState<'unlock_staff' | 'reveal_cost'>('unlock_staff');
   const [pinInput, setPinInput] = useState('');
 
-  // Revealed Cost Price IDs in Cart (resets when cart clears or locked)
+  // Revealed Cost Price IDs in Cart
   const [revealedCartKeys, setRevealedCartKeys] = useState<Record<string, boolean>>({});
   const [pendingRevealKey, setPendingRevealKey] = useState<string | null>(null);
 
@@ -578,7 +576,7 @@ export default function App() {
       const existing = await sbFetch(`shops?owner_email=eq.${encodeURIComponent(cleanId)}&select=*`);
       if (authMode === 'login') {
         if (!existing || existing.length === 0) {
-          alert('Is Mobile Number / Email se koi dukaan registered nahi hai. Pehle "New Shop Register" karein.');
+          alert('Is Mobile Number / Email se koi dukaan registered nahi hai. Pehle "Register New Shop" karein.');
           setAuthLoading(false);
           return;
         }
@@ -787,7 +785,6 @@ export default function App() {
       return;
     }
 
-    // Final stock safety verification
     for (const cItem of cart) {
       if (!cItem.productId.startsWith('quick_')) {
         const prod = products.find((p) => p.id === cItem.productId);
@@ -821,7 +818,6 @@ export default function App() {
       returned: false
     };
 
-    // Deduct Stock
     const updatedProducts = products.map((p) => {
       const matchingCartItems = cart.filter((c) => c.productId === p.id);
       if (matchingCartItems.length === 0) return p;
@@ -839,7 +835,6 @@ export default function App() {
     await saveProducts(updatedProducts);
     await upsertBill(newBill, [newBill, ...bills]);
 
-    // Update Customer Udhaar if Udhaar payment
     if (paymentMode === 'Udhaar') {
       const cName = customerName.trim();
       const cPhone = customerPhone.trim();
@@ -927,7 +922,6 @@ export default function App() {
 
     const allReturned = updatedItems.every((it) => (it.returnedQty || 0) >= it.qty);
 
-    // Restore stock for returned items
     const updatedProducts = products.map((p) => {
       const relevant = updatedItems
         .map((it, idx) => ({ it, toReturn: returnQtys[idx] || 0 }))
@@ -958,7 +952,6 @@ export default function App() {
       bills.map((b) => (b.id === updatedBill.id ? updatedBill : b))
     );
 
-    // If original bill was Udhaar, reduce customer's balance automatically
     if (returnBillModal.paymentMode === 'Udhaar' && refundAmount > 0) {
       const idx = udhaarList.findIndex(
         (u) => u.name.toLowerCase() === returnBillModal.customerName.toLowerCase()
@@ -1427,14 +1420,14 @@ If suggestedSellPrice is not written on bill, estimate costPrice * 1.25 rounded 
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Scan failed');
 
-      // Attach previous cost price comparison
       const enrichedItems = (data.result?.items || []).map((it: any) => {
         const existingProd = products.find(
           (p) => p.name.toLowerCase() === (it.name || '').toLowerCase()
         );
-        const existingVar = existingProd?.variants.find(
-          (v) => v.label.toLowerCase() === (it.variant || '').toLowerCase()
-        ) || existingProd?.variants[0];
+        const existingVar =
+          existingProd?.variants.find(
+            (v) => v.label.toLowerCase() === (it.variant || '').toLowerCase()
+          ) || existingProd?.variants[0];
         return {
           ...it,
           prevCost: existingVar ? existingVar.costPrice : null
@@ -1534,7 +1527,7 @@ If suggestedSellPrice is not written on bill, estimate costPrice * 1.25 rounded 
   };
 
   // ==========================================
-  // ANALYTICS & GALLA CALCULATIONS (POINT 4 & 5)
+  // ANALYTICS & GALLA CALCULATIONS
   // ==========================================
   const todayISO = getTodayISO();
   const todaysBills = bills.filter((b) => b.isoDate === todayISO);
@@ -1551,16 +1544,12 @@ If suggestedSellPrice is not written on bill, estimate costPrice * 1.25 rounded 
     .filter((b) => b.paymentMode === 'Udhaar')
     .reduce((s, b) => s + b.totalAmount, 0);
 
-  // Point 4: Aaj Ki Total Bikri = Cash + UPI + Udhaar sales
   const todayTotalSales = todayCashSales + todayUpiSales + todayUdhaarSales;
-
-  // Point 4: Gross Margin includes Udhaar sales margin on the same day
   const todayGrossProfit = todaysBills.reduce((s, b) => s + (b.totalProfit || 0), 0);
   const todaysExpenses = expenses.filter((e) => e.isoDate === todayISO);
   const todayTotalExpense = todaysExpenses.reduce((s, e) => s + e.amount, 0);
   const todayNetProfit = todayGrossProfit - todayTotalExpense;
 
-  // Point 4: Today's Sold Items & Item-wise Profit Breakdown
   const todaySoldItemsMap = new Map<
     string,
     { name: string; variant: string; qty: number; revenue: number; profit: number }
@@ -1585,7 +1574,6 @@ If suggestedSellPrice is not written on bill, estimate costPrice * 1.25 rounded 
   });
   const todaySoldItemsList = Array.from(todaySoldItemsMap.values());
 
-  // Point 5: Total Customer Udhaar Collection (Jama) Today
   const todayUdhaarCollection = udhaarList.reduce((total, cust) => {
     const custTodayJama = (cust.history || [])
       .filter((h) => h.type === 'jama' && h.isoDate === todayISO)
@@ -1593,7 +1581,6 @@ If suggestedSellPrice is not written on bill, estimate costPrice * 1.25 rounded 
     return total + custTodayJama;
   }, 0);
 
-  // Stock Alerts (Custom Dead Stock Days)
   const lowStockCount = products.filter((p) =>
     p.variants.some((v) => v.stock <= v.minAlert)
   ).length;
@@ -1621,7 +1608,7 @@ If suggestedSellPrice is not written on bill, estimate costPrice * 1.25 rounded 
   });
 
   // ==========================================
-  // THEME CLASSES (POINT 6: DARK & LIGHT MODE)
+  // THEME CLASSES
   // ==========================================
   const bgMain = darkMode ? 'bg-slate-950 text-slate-100' : 'bg-slate-50 text-slate-900';
   const cardBg = darkMode
@@ -1633,7 +1620,7 @@ If suggestedSellPrice is not written on bill, estimate costPrice * 1.25 rounded 
     : 'bg-slate-50 border-slate-200 text-slate-900 placeholder-slate-400';
 
   // ==========================================
-  // ONBOARDING / LOGIN SCREEN (POINT 1: CLEAN LANGUAGE)
+  // ONBOARDING / LOGIN SCREEN
   // ==========================================
   if (!shop) {
     return (
@@ -1785,7 +1772,6 @@ If suggestedSellPrice is not written on bill, estimate costPrice * 1.25 rounded 
   // ==========================================
   return (
     <div className={`min-h-screen pb-28 ${bgMain}`}>
-      {/* TOP HEADER */}
       <header
         className={`sticky top-0 z-30 border-b backdrop-blur-md px-4 py-3 ${
           darkMode ? 'bg-slate-900/90 border-slate-800' : 'bg-white/90 border-slate-200'
@@ -1818,7 +1804,6 @@ If suggestedSellPrice is not written on bill, estimate costPrice * 1.25 rounded 
           </div>
 
           <div className="flex items-center gap-1.5">
-            {/* Dark / Light Mode Toggle (Point 6) */}
             <button
               onClick={() => setDarkMode(!darkMode)}
               className={`p-2 rounded-xl border transition ${inputBg}`}
@@ -1831,7 +1816,6 @@ If suggestedSellPrice is not written on bill, estimate costPrice * 1.25 rounded 
               )}
             </button>
 
-            {/* Staff / Owner Mode Lock */}
             <button
               onClick={() => {
                 if (isStaffMode) {
@@ -1862,14 +1846,10 @@ If suggestedSellPrice is not written on bill, estimate costPrice * 1.25 rounded 
         </div>
       </header>
 
-      {/* MAIN CONTENT CONTAINER */}
       <main className="max-w-3xl mx-auto p-4 space-y-4">
-        {/* ==========================================
-            TAB 1: BILLING
-            ========================================== */}
+        {/* TAB 1: BILLING */}
         {activeTab === 'billing' && (
           <div className="space-y-4">
-            {/* Search + Quick Actions */}
             <div className="flex gap-2">
               <div className="relative flex-1">
                 <Search className="w-4 h-4 absolute left-3.5 top-3.5 text-slate-400" />
@@ -1895,7 +1875,6 @@ If suggestedSellPrice is not written on bill, estimate costPrice * 1.25 rounded 
               </button>
             </div>
 
-            {/* Direct ₹ Quick Item Box */}
             {showQuickBill && (
               <div className={`p-4 rounded-2xl border space-y-3 ${cardBg}`}>
                 <div className="flex items-center justify-between">
@@ -1931,7 +1910,6 @@ If suggestedSellPrice is not written on bill, estimate costPrice * 1.25 rounded 
               </div>
             )}
 
-            {/* Recent Bills & Partial Return Section (Point 2) */}
             {showRecentBills && (
               <div className={`p-4 rounded-2xl border space-y-3 ${cardBg}`}>
                 <div className="flex items-center justify-between">
@@ -1991,18 +1969,15 @@ If suggestedSellPrice is not written on bill, estimate costPrice * 1.25 rounded 
               </div>
             )}
 
-            {/* Product Selection Grid */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               {products
                 .filter((p) => p.name.toLowerCase().includes(searchQuery.toLowerCase()))
                 .slice(0, 12)
                 .map((prod) => (
                   <div key={prod.id} className={`p-3.5 rounded-2xl border space-y-2.5 ${cardBg}`}>
-                    <div className="flex items-start justify-between gap-2">
-                      <div>
-                        <h3 className="font-bold text-sm">{prod.name}</h3>
-                        <p className={`text-[11px] ${subText}`}>{prod.category}</p>
-                      </div>
+                    <div>
+                      <h3 className="font-bold text-sm">{prod.name}</h3>
+                      <p className={`text-[11px] ${subText}`}>{prod.category}</p>
                     </div>
                     <div className="flex flex-wrap gap-1.5">
                       {prod.variants.map((v) => {
@@ -2042,7 +2017,6 @@ If suggestedSellPrice is not written on bill, estimate costPrice * 1.25 rounded 
                 ))}
             </div>
 
-            {/* Active Cart & Checkout Box */}
             {cart.length > 0 && (
               <div className={`p-4 rounded-3xl border-2 border-indigo-500/40 shadow-lg space-y-4 ${cardBg}`}>
                 <div className="flex items-center justify-between">
@@ -2060,7 +2034,6 @@ If suggestedSellPrice is not written on bill, estimate costPrice * 1.25 rounded 
                   </button>
                 </div>
 
-                {/* Cart Items with Stock Cap + Secret Cost Price Lock (Point 2 & 3) */}
                 <div className="space-y-2.5">
                   {cart.map((item, idx) => {
                     const itemKey = `${item.productId}_${item.variantId}_${idx}`;
@@ -2091,7 +2064,6 @@ If suggestedSellPrice is not written on bill, estimate costPrice * 1.25 rounded 
                               />
                             </div>
 
-                            {/* Secret Cost Rate Peek Button (Point 3) */}
                             {item.costPrice > 0 && (
                               <button
                                 type="button"
@@ -2103,7 +2075,6 @@ If suggestedSellPrice is not written on bill, estimate costPrice * 1.25 rounded 
                                   }
                                 }}
                                 className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-amber-500/15 text-amber-600 text-[11px] font-semibold"
-                                title="Verify Owner PIN to check Cost Price before giving discount"
                               >
                                 {isCostVisible ? (
                                   <>
@@ -2119,7 +2090,6 @@ If suggestedSellPrice is not written on bill, estimate costPrice * 1.25 rounded 
                           </div>
                         </div>
 
-                        {/* Quantity Controls capped at maxStock */}
                         <div className="flex items-center gap-2 shrink-0">
                           <button
                             onClick={() => updateCartQty(idx, -1)}
@@ -2145,7 +2115,6 @@ If suggestedSellPrice is not written on bill, estimate costPrice * 1.25 rounded 
                   })}
                 </div>
 
-                {/* Customer Details & Payment Mode */}
                 <div className="grid grid-cols-2 gap-2">
                   <input
                     type="text"
@@ -2185,7 +2154,6 @@ If suggestedSellPrice is not written on bill, estimate costPrice * 1.25 rounded 
                   ))}
                 </div>
 
-                {/* Dynamic UPI QR Code */}
                 {showUpiQr && shop.upiId && (
                   <div className="p-3 rounded-2xl bg-white text-slate-900 border flex flex-col items-center gap-2">
                     <p className="text-xs font-bold">Scan & Pay ₹{cartTotal}</p>
@@ -2215,7 +2183,6 @@ If suggestedSellPrice is not written on bill, estimate costPrice * 1.25 rounded 
               </div>
             )}
 
-            {/* Completed Bill Receipt + WhatsApp Share */}
             {lastCompletedBill && (
               <div className="p-4 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-between gap-3">
                 <div>
@@ -2250,9 +2217,7 @@ If suggestedSellPrice is not written on bill, estimate costPrice * 1.25 rounded 
           </div>
         )}
 
-        {/* ==========================================
-            TAB 2: STOCK INVENTORY
-            ========================================== */}
+        {/* TAB 2: STOCK INVENTORY */}
         {activeTab === 'stock' && (
           <div className="space-y-4">
             <div className="flex items-center justify-between gap-2">
@@ -2369,9 +2334,7 @@ If suggestedSellPrice is not written on bill, estimate costPrice * 1.25 rounded 
           </div>
         )}
 
-        {/* ==========================================
-            TAB 3: KHATA (CUSTOMER + WHOLESALER) (POINT 5)
-            ========================================== */}
+        {/* TAB 3: KHATA */}
         {activeTab === 'khata' && (
           <div className="space-y-4">
             <div className="grid grid-cols-2 gap-2 p-1 rounded-2xl bg-slate-200/70 dark:bg-slate-800">
@@ -2395,7 +2358,6 @@ If suggestedSellPrice is not written on bill, estimate costPrice * 1.25 rounded 
 
             {khataSubTab === 'customer' ? (
               <div className="space-y-4">
-                {/* Point 5: Today's Total Customer Collection (Vasooli) Card */}
                 <div className="grid grid-cols-2 gap-3">
                   <div className={`p-3.5 rounded-2xl border ${cardBg}`}>
                     <span className={`text-[11px] font-semibold ${subText}`}>
@@ -2405,7 +2367,7 @@ If suggestedSellPrice is not written on bill, estimate costPrice * 1.25 rounded 
                       ₹{udhaarList.reduce((s, u) => s + u.balance, 0)}
                     </div>
                   </div>
-                  <div className={`p-3.5 rounded-2xl border border-emerald-500/30 bg-emerald-500/10`}>
+                  <div className="p-3.5 rounded-2xl border border-emerald-500/30 bg-emerald-500/10">
                     <span className="text-[11px] font-semibold text-emerald-600">
                       Aaj Ki Total Vasooli (Jama)
                     </span>
@@ -2482,7 +2444,6 @@ If suggestedSellPrice is not written on bill, estimate costPrice * 1.25 rounded 
                 </div>
               </div>
             ) : (
-              /* WHOLESALER KHATA SUB-TAB (POINT 5: PAY WHOLESALER OPTION) */
               <div className="space-y-4">
                 {isStaffMode ? (
                   <div className={`p-6 rounded-2xl border text-center space-y-2 ${cardBg}`}>
@@ -2541,7 +2502,6 @@ If suggestedSellPrice is not written on bill, estimate costPrice * 1.25 rounded 
                               <span>Paid: ₹{ws.paidAmount}</span>
                             </div>
 
-                            {/* Point 5: Pay / Jama Money to Wholesaler */}
                             {pending > 0 && (
                               <button
                                 onClick={() => {
@@ -2584,9 +2544,7 @@ If suggestedSellPrice is not written on bill, estimate costPrice * 1.25 rounded 
           </div>
         )}
 
-        {/* ==========================================
-            TAB 4: GALLA & PROFIT REPORT (POINT 4)
-            ========================================== */}
+        {/* TAB 4: GALLA & PROFIT REPORT */}
         {activeTab === 'galla' && (
           <div className="space-y-4">
             {isStaffMode ? (
@@ -2602,7 +2560,6 @@ If suggestedSellPrice is not written on bill, estimate costPrice * 1.25 rounded 
               </div>
             ) : (
               <>
-                {/* Main Galla Summary Cards */}
                 <div className="grid grid-cols-2 gap-3">
                   <div className={`p-4 rounded-2xl border ${cardBg}`}>
                     <span className={`text-xs font-semibold ${subText}`}>
@@ -2623,7 +2580,6 @@ If suggestedSellPrice is not written on bill, estimate costPrice * 1.25 rounded 
                   </div>
                 </div>
 
-                {/* Payment Mode Breakdown */}
                 <div className="grid grid-cols-3 gap-2.5">
                   <div className={`p-3 rounded-2xl border ${cardBg}`}>
                     <span className={`text-[11px] ${subText}`}>Cash Bikri</span>
@@ -2641,7 +2597,6 @@ If suggestedSellPrice is not written on bill, estimate costPrice * 1.25 rounded 
                   </div>
                 </div>
 
-                {/* Point 4: Today's Sold Items & Item-wise Profit Breakdown */}
                 <div className={`p-4 rounded-2xl border space-y-3 ${cardBg}`}>
                   <div className="flex items-center justify-between">
                     <h3 className="font-bold text-sm flex items-center gap-1.5">
@@ -2688,7 +2643,6 @@ If suggestedSellPrice is not written on bill, estimate costPrice * 1.25 rounded 
                   )}
                 </div>
 
-                {/* Shop Expenses Section */}
                 <div className={`p-4 rounded-2xl border space-y-3 ${cardBg}`}>
                   <div className="flex items-center justify-between">
                     <div>
@@ -2719,7 +2673,6 @@ If suggestedSellPrice is not written on bill, estimate costPrice * 1.25 rounded 
         )}
       </main>
 
-      {/* FLOATING AI VOICE BUTTON ("BOLKAR HISAAB") */}
       <button
         onClick={() => setShowVoiceModal(true)}
         className="fixed bottom-20 right-4 z-30 px-4 py-3 rounded-full bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs shadow-xl flex items-center gap-2"
@@ -2727,7 +2680,6 @@ If suggestedSellPrice is not written on bill, estimate costPrice * 1.25 rounded 
         <Mic className="w-4 h-4" /> Bolkar Hisaab
       </button>
 
-      {/* BOTTOM NAVIGATION BAR */}
       <nav
         className={`fixed bottom-0 inset-x-0 z-30 border-t px-2 py-2 ${
           darkMode ? 'bg-slate-900 border-slate-800' : 'bg-white border-slate-200'
@@ -2758,11 +2710,7 @@ If suggestedSellPrice is not written on bill, estimate costPrice * 1.25 rounded 
         </div>
       </nav>
 
-      {/* ==========================================
-          MODALS
-          ========================================== */}
-
-      {/* 1. OWNER PIN VERIFICATION MODAL (STAFF UNLOCK OR COST RATE PEEK) */}
+      {/* MODALS */}
       {showPinModal && (
         <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
           <form onSubmit={handleVerifyPin} className={`w-full max-w-xs p-5 rounded-3xl border space-y-4 ${cardBg}`}>
@@ -2794,7 +2742,6 @@ If suggestedSellPrice is not written on bill, estimate costPrice * 1.25 rounded 
         </div>
       )}
 
-      {/* 2. PARTIAL ITEM RETURN MODAL (POINT 2) */}
       {returnBillModal && (
         <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
           <div className={`w-full max-w-md p-5 rounded-3xl border space-y-4 ${cardBg}`}>
@@ -2866,7 +2813,6 @@ If suggestedSellPrice is not written on bill, estimate costPrice * 1.25 rounded 
         </div>
       )}
 
-      {/* 3. ADD / EDIT PRODUCT MODAL (WITH CUSTOM DEAD STOCK DAYS - POINT 3) */}
       {showProductModal && (
         <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4 overflow-y-auto">
           <form
@@ -2999,7 +2945,6 @@ If suggestedSellPrice is not written on bill, estimate costPrice * 1.25 rounded 
         </div>
       )}
 
-      {/* 4. CUSTOMER JAMA MODAL */}
       {jamaCustomer && (
         <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
           <form onSubmit={handleCustomerJama} className={`w-full max-w-sm p-5 rounded-3xl border space-y-4 ${cardBg}`}>
@@ -3038,7 +2983,6 @@ If suggestedSellPrice is not written on bill, estimate costPrice * 1.25 rounded 
         </div>
       )}
 
-      {/* 5. NEW CUSTOMER UDHAAR MODAL */}
       {showNewUdhaarModal && (
         <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
           <form onSubmit={handleAddManualUdhaar} className={`w-full max-w-sm p-5 rounded-3xl border space-y-3 ${cardBg}`}>
@@ -3081,7 +3025,6 @@ If suggestedSellPrice is not written on bill, estimate costPrice * 1.25 rounded 
         </div>
       )}
 
-      {/* 6. ADD WHOLESALER BILL MODAL */}
       {showWholesalerModal && (
         <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
           <form onSubmit={handleAddWholesaler} className={`w-full max-w-sm p-5 rounded-3xl border space-y-3 ${cardBg}`}>
@@ -3131,7 +3074,6 @@ If suggestedSellPrice is not written on bill, estimate costPrice * 1.25 rounded 
         </div>
       )}
 
-      {/* 7. PAY WHOLESALER MODAL (POINT 5) */}
       {payWholesaler && (
         <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
           <form onSubmit={handlePayWholesalerSubmit} className={`w-full max-w-sm p-5 rounded-3xl border space-y-3 ${cardBg}`}>
@@ -3184,7 +3126,6 @@ If suggestedSellPrice is not written on bill, estimate costPrice * 1.25 rounded 
         </div>
       )}
 
-      {/* 8. ADD EXPENSE MODAL */}
       {showExpenseModal && (
         <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
           <form onSubmit={handleAddExpense} className={`w-full max-w-sm p-5 rounded-3xl border space-y-3 ${cardBg}`}>
@@ -3220,7 +3161,6 @@ If suggestedSellPrice is not written on bill, estimate costPrice * 1.25 rounded 
         </div>
       )}
 
-      {/* 9. BOLKAR HISAAB (AI VOICE) MODAL */}
       {showVoiceModal && (
         <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
           <div className={`w-full max-w-md p-5 rounded-3xl border space-y-4 ${cardBg}`}>
@@ -3280,7 +3220,6 @@ If suggestedSellPrice is not written on bill, estimate costPrice * 1.25 rounded 
         </div>
       )}
 
-      {/* 10. AI PARCHA SCAN MODAL */}
       {showScanModal && (
         <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4 overflow-y-auto">
           <div className={`w-full max-w-md p-5 rounded-3xl border space-y-4 my-8 ${cardBg}`}>
