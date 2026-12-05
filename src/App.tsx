@@ -11,11 +11,10 @@ import {
 // SUPABASE CLOUD CONFIG
 // ==========================================
 const SUPABASE_URL = 'https://mmkoddyasbocqdutqnrp.supabase.co';
-const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im1ta29kZHlhc2JvY3FkdXRxbnJwIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzUxOTc1OTMsImV4cCI6MjA5MDc3MzU5M30.t_4Q_S28f_P3h2w222k1a5Q9a8_3b_5b_7c_9d_1e_3f_5a';
+const SUPABASE_ANON_KEY = 'sb_publishable_eUyEOoIagIQjnEglDslaRg_aWf85WWo';
 
 const sbHeaders = {
   'apikey': SUPABASE_ANON_KEY,
-  'Authorization': `Bearer ${SUPABASE_ANON_KEY}`,
   'Content-Type': 'application/json',
   'Prefer': 'return=representation'
 };
