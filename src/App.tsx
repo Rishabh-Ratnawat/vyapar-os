@@ -4,7 +4,8 @@ import {
   Trash2, CheckCircle2, Sparkles, Cloud, CloudOff,
   ShoppingCart, MessageSquare, Send, RotateCcw, Receipt, X,
   BookOpen, Wallet, Lock, Unlock, Image as ImageIcon, TrendingUp,
-  Mic, ScanLine, Edit3, ArrowUp, ArrowDown, LogOut, Eye, EyeOff
+  Mic, ScanLine, Edit3, ArrowUp, ArrowDown, LogOut, Eye, EyeOff,
+  History, Download, Upload, ShieldCheck
 } from 'lucide-react';
 
 // --- SUPABASE CLOUD CONFIG ---
@@ -28,6 +29,36 @@ async function sbFetch(path: string, options: RequestInit = {}) {
   const text = await res.text();
   return text ? JSON.parse(text) : null;
 }
+
+// --- VALIDATION & SECURITY HELPERS ---
+const isValidMobileOrEmail = (val: string): boolean => {
+  const clean = val.trim();
+  const mobileRegex = /^[6-9]\d{9}$/;
+  const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+  return mobileRegex.test(clean) || emailRegex.test(clean);
+};
+
+const isValidOptionalPhone = (val: string): boolean => {
+  const clean = val.trim();
+  if (!clean) return true;
+  return /^[6-9]\d{9}$/.test(clean);
+};
+
+const isValidUpiId = (val: string): boolean => {
+  const clean = val.trim();
+  if (!clean) return true;
+  return /^[a-zA-Z0-9.\-_]{2,}@[a-zA-Z]{2,}$/.test(clean);
+};
+
+const hashPin = (pin: string): string => {
+  let hash = 0;
+  const salted = `vyapar_salt_${pin}_2026`;
+  for (let i = 0; i < salted.length; i++) {
+    hash = (hash << 5) - hash + salted.charCodeAt(i);
+    hash |= 0;
+  }
+  return `h_${Math.abs(hash)}`;
+};
 
 // --- TYPES ---
 interface Variant {
@@ -55,7 +86,7 @@ interface ShopProfile {
   shopName: string;
   upiId: string;
   shopType: 'Footwear' | 'Clothing' | 'Kirana' | 'General';
-  ownerPin: string;
+  ownerPinHash: string;
 }
 
 interface CartItem {
@@ -98,6 +129,13 @@ interface UdhaarCollectionRecord {
   amount: number;
 }
 
+interface WholesalerPaymentLog {
+  id: string;
+  date: string;
+  amount: number;
+  mode: 'Cash' | 'UPI';
+}
+
 interface WholesalerEntry {
   id: string;
   dealerName: string;
@@ -106,6 +144,7 @@ interface WholesalerEntry {
   paidAmount: number;
   note: string;
   billPhoto?: string;
+  paymentHistory?: WholesalerPaymentLog[];
 }
 
 interface ExpenseItem {
@@ -156,23 +195,49 @@ async function callSecureAI(parts: any[]) {
   throw new Error('No response from AI');
 }
 
+function transliterateDevanagariToEnglish(input: string): string {
+  const map: Record<string, string> = {
+    'अ': 'a', 'आ': 'aa', 'इ': 'i', 'ई': 'ee', 'उ': 'u', 'ऊ': 'oo', 'ए': 'e', 'ऐ': 'ai', 'ओ': 'o', 'औ': 'au',
+    'क': 'ka', 'ख': 'kha', 'ग': 'ga', 'घ': 'gha', 'च': 'cha', 'छ': 'chha', 'ज': 'ja', 'झ': 'jha',
+    'ट': 'ta', 'ठ': 'tha', 'ड': 'da', 'ढ': 'dha', 'ण': 'na', 'त': 'ta', 'थ': 'tha', 'द': 'da', 'ध': 'dha', 'न': 'na',
+    'प': 'pa', 'फ': 'pha', 'ब': 'ba', 'भ': 'bha', 'म': 'ma', 'य': 'ya', 'र': 'ra', 'ल': 'la', 'व': 'va',
+    'श': 'sha', 'ष': 'sha', 'स': 'sa', 'ह': 'ha', 'ा': 'a', 'ि': 'i', 'ी': 'ee', 'ु': 'u', 'ू': 'oo',
+    'े': 'e', 'ै': 'ai', 'ो': 'o', 'ौ': 'au', 'ं': 'n', '्': '', ' ': ' '
+  };
+  let out = '';
+  for (const ch of input) {
+    out += map[ch] !== undefined ? map[ch] : ch;
+  }
+  return out
+    .replace(/a([aeiou])/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
 function offlineFallbackParse(text: string): VoiceParsedAction {
   const lower = text.toLowerCase();
   const numMatch = text.match(/(\d+(\.\d+)?)/);
   const amount = numMatch ? Number(numMatch[1]) : 0;
 
   let type: 'udhaar' | 'sale' | 'expense' = 'udhaar';
-  if (lower.includes('bik') || lower.includes('bech') || lower.includes('sale') || lower.includes('cash')) {
+  if (lower.includes('bik') || lower.includes('bech') || lower.includes('sale') || lower.includes('cash') || text.includes('बिक') || text.includes('बेच')) {
     type = 'sale';
-  } else if (lower.includes('kharch') || lower.includes('chai') || lower.includes('bhada') || lower.includes('bijli')) {
+  } else if (lower.includes('kharch') || lower.includes('chai') || lower.includes('bhada') || lower.includes('bijli') || text.includes('खर्च') || text.includes('चाय')) {
     type = 'expense';
   }
 
-  const cleanedName = text
+  let cleanedName = text
     .replace(/\d+/g, '')
-    .replace(/(के|का|की|को|रुपये|रुपए|उधार|लिख|दो|ऐड|कर|बिक|गया|खर्चा|तारीख|ke|ka|ki|ko|rupaye|udhaar|likh|do|add|kar)/gi, ' ')
+    .replace(/(के|का|की|को|रुपये|रुपए|उधार|लिख|दो|ऐड|कर|बिक|गया|खर्चा|तारीख|ke|ka|ki|ko|rupaye|udhaar|likh|do|add|kar|sale|cash)/gi, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+
+  if (/[\u0900-\u097F]/.test(cleanedName)) {
+    cleanedName = transliterateDevanagariToEnglish(cleanedName);
+  } else if (cleanedName) {
+    cleanedName = cleanedName.replace(/\b\w/g, (c) => c.toUpperCase());
+  }
 
   return {
     type,
@@ -184,15 +249,43 @@ function offlineFallbackParse(text: string): VoiceParsedAction {
   };
 }
 
+function parseWholesalerNoteHistory(note: string): WholesalerPaymentLog[] {
+  if (!note) return [];
+  const logs: WholesalerPaymentLog[] = [];
+  const parts = note.split('|');
+  parts.forEach((p, idx) => {
+    const match = p.match(/Paid\s*₹(\d+)\s*\((Cash|UPI)\)\s*on\s*([0-9\/\-]+)/i);
+    if (match) {
+      logs.push({
+        id: `legacy-${idx}`,
+        amount: Number(match[1]),
+        mode: (match[2].toUpperCase() === 'UPI' ? 'UPI' : 'Cash'),
+        date: match[3],
+      });
+    }
+  });
+  return logs;
+}
+
 export default function App() {
   const [activeTab, setActiveTab] = useState<'billing' | 'stock' | 'khata' | 'galla'>('billing');
   const [khataSubTab, setKhataSubTab] = useState<'customer' | 'wholesaler'>('customer');
   const [isStaffMode, setIsStaffMode] = useState(false);
   const [cloudStatus, setCloudStatus] = useState<'synced' | 'syncing' | 'offline'>('synced');
 
+  // Security PIN Lockout State
+  const [failedPinAttempts, setFailedPinAttempts] = useState(0);
+  const [pinLockedUntil, setPinLockedUntil] = useState<number>(0);
+
   const [shop, setShop] = useState<ShopProfile | null>(() => {
     const saved = localStorage.getItem('vyapar_shop');
-    return saved ? JSON.parse(saved) : null;
+    if (!saved) return null;
+    const parsed = JSON.parse(saved);
+    if (parsed.ownerPin && !parsed.ownerPinHash) {
+      parsed.ownerPinHash = hashPin(parsed.ownerPin);
+      delete parsed.ownerPin;
+    }
+    return parsed;
   });
 
   const [products, setProducts] = useState<Product[]>(() => {
@@ -233,7 +326,9 @@ export default function App() {
   const [shopType, setShopType] = useState<'Footwear' | 'Clothing' | 'Kirana' | 'General'>('Footwear');
   const [ownerPin, setOwnerPin] = useState('1234');
 
+  // Stock Add & Edit States
   const [showAddModal, setShowAddModal] = useState(false);
+  const [editingProduct, setEditingProduct] = useState<Product | null>(null);
   const [filterMode, setFilterMode] = useState<'all' | 'low' | 'dead'>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [itemName, setItemName] = useState('');
@@ -242,7 +337,9 @@ export default function App() {
   const [deadStockDaysInput, setDeadStockDaysInput] = useState<number>(60);
   const [variants, setVariants] = useState<Variant[]>([]);
 
+  // Billing & Voice Search States
   const [billSearch, setBillSearch] = useState('');
+  const [isBillSearchListening, setIsBillSearchListening] = useState(false);
   const [selectedProductForVariant, setSelectedProductForVariant] = useState<Product | null>(null);
   const [cart, setCart] = useState<CartItem[]>([]);
   const [showDirectAmountModal, setShowDirectAmountModal] = useState(false);
@@ -259,6 +356,7 @@ export default function App() {
   const [paymentMode, setPaymentMode] = useState<'Cash' | 'UPI' | 'Udhaar'>('Cash');
   const [completedBill, setCompletedBill] = useState<Bill | null>(null);
   const [showPastBillsModal, setShowPastBillsModal] = useState(false);
+  const [pastBillSearch, setPastBillSearch] = useState('');
 
   // Partial Return Modal
   const [returnTargetBill, setReturnTargetBill] = useState<Bill | null>(null);
@@ -278,10 +376,11 @@ export default function App() {
   const [wPhoto, setWPhoto] = useState('');
   const [viewBillPhoto, setViewBillPhoto] = useState<string | null>(null);
 
-  // Wholesaler Payment Jama Modal
+  // Wholesaler Payment Jama & History Modal
   const [payWholesalerTarget, setPayWholesalerTarget] = useState<WholesalerEntry | null>(null);
   const [wPayInput, setWPayInput] = useState('');
   const [wPayMode, setWPayMode] = useState<'Cash' | 'UPI'>('Cash');
+  const [viewHistoryWholesaler, setViewHistoryWholesaler] = useState<WholesalerEntry | null>(null);
 
   const [showExpenseModal, setShowExpenseModal] = useState(false);
   const [expTitle, setExpTitle] = useState('');
@@ -327,6 +426,34 @@ export default function App() {
       pullCloudData(shop.id);
     }
   }, [shop?.id]);
+
+  // --- PIN VERIFICATION WITH LOCKOUT PROTECTION ---
+  const verifyOwnerPin = (promptMessage: string): boolean => {
+    if (Date.now() < pinLockedUntil) {
+      const secsLeft = Math.ceil((pinLockedUntil - Date.now()) / 1000);
+      alert(`Too many wrong PIN attempts! Locked for ${secsLeft} seconds.`);
+      return false;
+    }
+    const enteredPin = prompt(promptMessage);
+    if (enteredPin === null) return false;
+
+    const expectedHash = shop?.ownerPinHash || hashPin('1234');
+    if (hashPin(enteredPin.trim()) === expectedHash) {
+      setFailedPinAttempts(0);
+      return true;
+    } else {
+      const nextAttempts = failedPinAttempts + 1;
+      setFailedPinAttempts(nextAttempts);
+      if (nextAttempts >= 3) {
+        setPinLockedUntil(Date.now() + 30000);
+        setFailedPinAttempts(0);
+        alert('3 wrong PIN attempts! Security lock active for 30 seconds.');
+      } else {
+        alert(`Incorrect PIN! (${3 - nextAttempts} attempts remaining)`);
+      }
+      return false;
+    }
+  };
 
   const pullCloudData = async (shopId: string) => {
     setCloudStatus('syncing');
@@ -387,19 +514,39 @@ export default function App() {
             paidAmount: Number(w.paid_amount),
             note: w.note || '',
             billPhoto: w.bill_photo_url || undefined,
+            paymentHistory: parseWholesalerNoteHistory(w.note || ''),
           }))
         );
       }
       if (dbExpenses) {
-        setExpenses(
-          dbExpenses.map((e: any) => ({
-            id: e.id,
-            date: e.date_str,
-            isoDate: e.iso_date,
-            title: e.title,
-            amount: Number(e.amount),
-          }))
-        );
+        const todayIsoStr = new Date().toISOString().split('T')[0];
+        const normalExpenses: ExpenseItem[] = [];
+        const syncedCollections: UdhaarCollectionRecord[] = [];
+
+        dbExpenses.forEach((e: any) => {
+          if (String(e.title).startsWith('__UDHAAR_COLLECTION__:')) {
+            const custName = String(e.title).replace('__UDHAAR_COLLECTION__:', '').trim();
+            syncedCollections.push({
+              id: e.id,
+              isoDate: e.iso_date || todayIsoStr,
+              customerName: custName,
+              amount: Number(e.amount),
+            });
+          } else {
+            normalExpenses.push({
+              id: e.id,
+              date: e.date_str,
+              isoDate: e.iso_date,
+              title: e.title,
+              amount: Number(e.amount),
+            });
+          }
+        });
+
+        setExpenses(normalExpenses);
+        if (syncedCollections.length > 0) {
+          setUdhaarCollections(syncedCollections);
+        }
       }
       setCloudStatus('synced');
     } catch {
@@ -532,7 +679,23 @@ export default function App() {
 
   const handleSaveShop = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!shopName.trim() || !loginIdInput.trim()) return;
+    if (!isValidMobileOrEmail(loginIdInput)) {
+      alert('Please enter a valid 10-digit Indian Mobile Number or valid Email ID!');
+      return;
+    }
+    if (shopName.trim().length < 2) {
+      alert('Please enter a valid Shop Name (minimum 2 characters).');
+      return;
+    }
+    if (!isValidUpiId(upiId)) {
+      alert('Please enter a valid UPI ID (e.g. 9876543210@ybl) or leave it blank.');
+      return;
+    }
+    if (!/^\d{4}$/.test(ownerPin)) {
+      alert('Owner Security PIN must be exactly 4 digits (e.g. 1234).');
+      return;
+    }
+
     setAuthLoading(true);
     try {
       const cleanId = loginIdInput.trim().toLowerCase();
@@ -544,7 +707,7 @@ export default function App() {
           shop_name: shopName.trim(),
           upi_id: upiId.trim(),
           shop_type: shopType,
-          owner_pin: ownerPin || '1234',
+          owner_pin: ownerPin,
         }),
       });
       const dbShop = created?.[0];
@@ -554,17 +717,17 @@ export default function App() {
         shopName: shopName.trim(),
         upiId: upiId.trim(),
         shopType,
-        ownerPin: ownerPin || '1234',
+        ownerPinHash: hashPin(ownerPin),
       };
       setShop(profile);
       if (dbShop?.id) await pullCloudData(dbShop.id);
     } catch {
       setShop({
-        ownerEmail: loginIdInput.trim(),
+        ownerEmail: loginIdInput.trim().toLowerCase(),
         shopName: shopName.trim(),
         upiId: upiId.trim(),
         shopType,
-        ownerPin: ownerPin || '1234',
+        ownerPinHash: hashPin(ownerPin),
       });
     } finally {
       setAuthLoading(false);
@@ -573,7 +736,10 @@ export default function App() {
 
   const handleExistingShopLogin = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!loginIdInput.trim()) return;
+    if (!isValidMobileOrEmail(loginIdInput)) {
+      alert('Please enter a valid 10-digit Mobile Number or valid Email ID!');
+      return;
+    }
     setAuthLoading(true);
     try {
       const cleanId = encodeURIComponent(loginIdInput.trim().toLowerCase());
@@ -590,7 +756,7 @@ export default function App() {
         shopName: dbShop.shop_name,
         upiId: dbShop.upi_id || '',
         shopType: dbShop.shop_type || 'General',
-        ownerPin: dbShop.owner_pin || '1234',
+        ownerPinHash: hashPin(dbShop.owner_pin || '1234'),
       };
       setShop(profile);
       await pullCloudData(dbShop.id);
@@ -620,6 +786,53 @@ export default function App() {
     }
   };
 
+  // --- DATA BACKUP & RESTORE (SAFETY) ---
+  const handleExportBackup = () => {
+    const backupPayload = {
+      exportedAt: new Date().toISOString(),
+      shop,
+      products,
+      bills,
+      udhaarList,
+      udhaarCollections,
+      wholesalers,
+      expenses,
+    };
+    const blob = new Blob([JSON.stringify(backupPayload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${(shop?.shopName || 'vyapar').replace(/\s+/g, '_')}_backup_${new Date().toISOString().split('T')[0]}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleImportBackup = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (ev) => {
+      try {
+        const parsed = JSON.parse(ev.target?.result as string);
+        if (!parsed.products || !parsed.bills) {
+          alert('Invalid backup file format!');
+          return;
+        }
+        if (!confirm('Restore data from this backup file? Current device data will be updated.')) return;
+        setProducts(parsed.products || []);
+        setBills(parsed.bills || []);
+        setUdhaarList(parsed.udhaarList || []);
+        setUdhaarCollections(parsed.udhaarCollections || []);
+        setWholesalers(parsed.wholesalers || []);
+        setExpenses(parsed.expenses || []);
+        alert('✓ Backup restored successfully!');
+      } catch {
+        alert('Failed to read backup file.');
+      }
+    };
+    reader.readAsText(file);
+  };
+
   const compressImage = (file: File, maxWidth: number, callback: (base64: string) => void) => {
     const reader = new FileReader();
     reader.onload = (event) => {
@@ -646,11 +859,8 @@ export default function App() {
       setActiveTab('billing');
       alert('Staff Mode ON: Profit, Cost Price & Khata are now locked.');
     } else {
-      const enteredPin = prompt('Enter Owner PIN (Default: 1234):');
-      if (enteredPin === (shop?.ownerPin || '1234')) {
+      if (verifyOwnerPin('Enter 4-digit Owner PIN (Default: 1234):')) {
         setIsStaffMode(false);
-      } else if (enteredPin !== null) {
-        alert('Incorrect PIN!');
       }
     }
   };
@@ -665,16 +875,14 @@ export default function App() {
       setRevealedCostKeys((prev) => ({ ...prev, [key]: true }));
       return;
     }
-    const enteredPin = prompt('Enter 4-digit Owner PIN to view Cost Rate:');
-    if (enteredPin === (shop?.ownerPin || '1234')) {
+    if (verifyOwnerPin('Enter 4-digit Owner PIN to view Cost Rate:')) {
       if (!isStaffMode) setPinVerifiedSession(true);
       setRevealedCostKeys((prev) => ({ ...prev, [key]: true }));
-    } else if (enteredPin !== null) {
-      alert('Incorrect PIN!');
     }
   };
 
   const openAddProduct = () => {
+    setEditingProduct(null);
     const defaults = DEFAULT_VARIANTS_BY_TYPE[shop?.shopType || 'General'];
     const today = new Date().toISOString().split('T')[0];
     setDeadStockDaysInput(60);
@@ -693,6 +901,16 @@ export default function App() {
     setItemName('');
     setItemCategory(shop?.shopType || 'General');
     setItemPhoto('');
+    setShowAddModal(true);
+  };
+
+  const openEditProduct = (product: Product) => {
+    setEditingProduct(product);
+    setItemName(product.name);
+    setItemCategory(product.category);
+    setItemPhoto(product.photo || '');
+    setDeadStockDaysInput(product.variants[0]?.deadStockDays || 60);
+    setVariants(product.variants.map((v) => ({ ...v })));
     setShowAddModal(true);
   };
 
@@ -715,22 +933,47 @@ export default function App() {
 
   const handleSaveProduct = (e: React.FormEvent) => {
     e.preventDefault();
-    const validVariants = variants
-      .filter((v) => v.label.trim() !== '' && (v.stock > 0 || v.sellingPrice > 0))
-      .map((v) => ({ ...v, deadStockDays: deadStockDaysInput || 60 }));
-    if (!itemName.trim() || validVariants.length === 0) {
-      alert('Please enter item name and at least one Size/Rate with Stock.');
+    if (itemName.trim().length < 2) {
+      alert('Please enter a valid item name (minimum 2 characters).');
       return;
     }
-    const newProduct: Product = {
-      id: Date.now().toString(),
-      name: itemName.trim(),
-      category: itemCategory.trim() || 'General',
-      photo: itemPhoto,
-      variants: validVariants,
-    };
-    setProducts([newProduct, ...products]);
-    syncProductToCloud(newProduct);
+    const validVariants = variants
+      .filter((v) => v.label.trim() !== '' && (v.stock > 0 || v.sellingPrice > 0))
+      .map((v) => ({
+        ...v,
+        purchasePrice: Math.max(0, Number(v.purchasePrice) || 0),
+        sellingPrice: Math.max(0, Number(v.sellingPrice) || 0),
+        stock: Math.max(0, Math.floor(Number(v.stock) || 0)),
+        deadStockDays: deadStockDaysInput || 60,
+      }));
+
+    if (validVariants.length === 0) {
+      alert('Please enter at least one valid Size/Rate with Selling Price or Stock.');
+      return;
+    }
+
+    if (editingProduct) {
+      const updatedProd: Product = {
+        ...editingProduct,
+        name: itemName.trim(),
+        category: itemCategory.trim() || 'General',
+        photo: itemPhoto,
+        variants: validVariants,
+      };
+      setProducts(products.map((p) => (p.id === editingProduct.id ? updatedProd : p)));
+      syncProductToCloud(updatedProd);
+    } else {
+      const newProduct: Product = {
+        id: Date.now().toString(),
+        name: itemName.trim(),
+        category: itemCategory.trim() || 'General',
+        photo: itemPhoto,
+        variants: validVariants,
+      };
+      setProducts([newProduct, ...products]);
+      syncProductToCloud(newProduct);
+    }
+    setEditingProduct(null);
     setShowAddModal(false);
   };
 
@@ -776,6 +1019,35 @@ export default function App() {
     }
   };
 
+  // --- VOICE SEARCH IN BILLING ---
+  const startBillVoiceSearch = () => {
+    const SpeechRecognition = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+    if (!SpeechRecognition) {
+      alert('Voice search is not supported in this browser.');
+      return;
+    }
+    const recognition = new SpeechRecognition();
+    recognition.lang = 'en-IN';
+    recognition.interimResults = true;
+    recognition.maxAlternatives = 1;
+    setIsBillSearchListening(true);
+
+    recognition.onresult = (event: any) => {
+      let spoken = '';
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        spoken += event.results[i][0].transcript;
+      }
+      const cleanEnglish = /[\u0900-\u097F]/.test(spoken)
+        ? transliterateDevanagariToEnglish(spoken)
+        : spoken.trim();
+      setBillSearch(cleanEnglish);
+    };
+
+    recognition.onend = () => setIsBillSearchListening(false);
+    recognition.onerror = () => setIsBillSearchListening(false);
+    recognition.start();
+  };
+
   // --- STOCK CAP HELPERS ---
   const getAvailableStock = (productId: string, variantId: string): number => {
     const prod = products.find((p) => p.id === productId);
@@ -817,7 +1089,10 @@ export default function App() {
   const handleAddDirectAmount = (e: React.FormEvent) => {
     e.preventDefault();
     const amt = Number(directAmount);
-    if (!amt || amt <= 0) return;
+    if (!amt || amt <= 0) {
+      alert('Please enter a valid positive amount.');
+      return;
+    }
     setCart([
       ...cart,
       {
@@ -886,8 +1161,12 @@ export default function App() {
   const handleFinalizeBill = (e: React.FormEvent) => {
     e.preventDefault();
     if (cart.length === 0) return;
-    if (paymentMode === 'Udhaar' && !customerName.trim()) {
-      alert('Customer name is required for Udhaar bills!');
+    if (paymentMode === 'Udhaar' && customerName.trim().length < 2) {
+      alert('Valid Customer Name (min 2 letters) is required for Udhaar bills!');
+      return;
+    }
+    if (!isValidOptionalPhone(customerPhone)) {
+      alert('Please enter a valid 10-digit Mobile Number or leave it blank.');
       return;
     }
 
@@ -975,7 +1254,6 @@ export default function App() {
       return;
     }
 
-    // Restore stock for returned items only
     const restoredProducts = products.map((prod) => {
       const hasMatch = returnTargetBill.items.some((i, idx) => i.productId === prod.id && (returnSelections[idx] || 0) > 0);
       if (!hasMatch) return prod;
@@ -1016,7 +1294,7 @@ export default function App() {
     alert(`₹${totalReturnAmt} items returned & stock updated!`);
   };
 
-  // --- AI FEATURE 1: BOLKAR HISAAB ---
+  // --- AI FEATURE 1: BOLKAR HISAAB (ENGLISH OUTPUT) ---
   const startVoiceRecording = () => {
     const SpeechRecognition = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
     if (!SpeechRecognition) {
@@ -1071,25 +1349,30 @@ export default function App() {
       .map((p) => `${p.name} (${p.variants.map((v) => `${v.label} ₹${v.sellingPrice}`).join(', ')})`)
       .join('; ');
 
-    const prompt = `Parse this Indian shopkeeper Hindi/Hinglish voice note into JSON:
+    const prompt = `Parse this Indian shopkeeper Hindi/Hinglish voice note into strict English JSON.
+CRITICAL RULE: Even if the input is in Hindi Devanagari script (like "राहुल के 250 उधार लिख दो"), transliterate and output "name" and "variantLabel" STRICTLY in English Roman alphabet (e.g. "Rahul", NOT "राहुल").
 Text: "${spokenText}"
 Inventory: [${inventoryContext}]
-Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item or expense name", "variantLabel": "size if mentioned else empty", "qty": 1, "amount": number}`;
+Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "English customer or item or expense name", "variantLabel": "English size if mentioned else empty", "qty": 1, "amount": number}`;
 
     try {
       const parsed = await callSecureAI([{ text: prompt }]);
+      let englishName = String(parsed.name || '');
+      if (/[\u0900-\u097F]/.test(englishName)) {
+        englishName = transliterateDevanagariToEnglish(englishName);
+      }
       setVoiceParsed({
         type: parsed.type || 'udhaar',
-        name: parsed.name || '',
-        variantLabel: parsed.variantLabel || '',
-        qty: Number(parsed.qty) || 1,
-        amount: Number(parsed.amount) || 0,
+        name: englishName || 'Customer',
+        variantLabel: String(parsed.variantLabel || ''),
+        qty: Math.max(1, Number(parsed.qty) || 1),
+        amount: Math.max(0, Number(parsed.amount) || 0),
         rawText: spokenText,
       });
     } catch {
       const fallback = offlineFallbackParse(spokenText);
       setVoiceParsed(fallback);
-      setVoiceNote('Filled using Smart Offline mode, please review before saving.');
+      setVoiceNote('Filled using Smart Offline mode in English, please verify before saving.');
     } finally {
       setVoiceLoading(false);
     }
@@ -1097,17 +1380,21 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
 
   const confirmAndSaveVoiceEntry = () => {
     if (!voiceParsed) return;
+    if (!voiceParsed.name.trim() || voiceParsed.amount <= 0) {
+      alert('Please enter a valid English Name and positive Amount.');
+      return;
+    }
     const todayIso = new Date().toISOString().split('T')[0];
 
     if (voiceParsed.type === 'udhaar') {
-      addOrUpdateCustomerUdhaar(voiceParsed.name || 'Customer', '', voiceParsed.amount);
-      alert(`✓ Saved ₹${voiceParsed.amount} Udhaar for ${voiceParsed.name}!`);
+      addOrUpdateCustomerUdhaar(voiceParsed.name.trim(), '', voiceParsed.amount);
+      alert(`✓ Saved ₹${voiceParsed.amount} Udhaar for ${voiceParsed.name.trim()}!`);
     } else if (voiceParsed.type === 'expense') {
       const newExp: ExpenseItem = {
         id: Date.now().toString(),
         date: new Date().toLocaleDateString('en-IN'),
         isoDate: todayIso,
-        title: voiceParsed.name || 'Shop Expense',
+        title: voiceParsed.name.trim() || 'Shop Expense',
         amount: voiceParsed.amount,
       };
       setExpenses([newExp, ...expenses]);
@@ -1148,7 +1435,7 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
         items: [
           {
             productId: matchedProdId,
-            productName: voiceParsed.name,
+            productName: voiceParsed.name.trim(),
             variantId: matchedVarId,
             variantLabel: voiceParsed.variantLabel || 'Standard',
             purchasePrice,
@@ -1181,8 +1468,8 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
       setOcrItems([]);
 
       const base64Pure = base64DataUrl.split(',')[1];
-      const prompt = `Extract all items from this Indian wholesale shop bill into JSON:
-{"dealerName": "Dealer name", "items": [{"name": "Item name", "variantLabel": "Size or Standard", "qty": 1, "purchasePrice": 100}]}`;
+      const prompt = `Extract all items from this Indian wholesale shop bill into English JSON:
+{"dealerName": "Dealer name in English", "items": [{"name": "Item name in English", "variantLabel": "Size or Standard", "qty": 1, "purchasePrice": 100}]}`;
 
       try {
         const parsed = await callSecureAI([
@@ -1212,8 +1499,8 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
           return {
             name: item.name || 'Item',
             variantLabel: item.variantLabel || 'Standard',
-            qty: Number(item.qty) || 1,
-            newPurchasePrice: Number(item.purchasePrice) || 0,
+            qty: Math.max(1, Number(item.qty) || 1),
+            newPurchasePrice: Math.max(0, Number(item.purchasePrice) || 0),
             sellingPrice: existingSellPrice,
             oldPurchasePrice: oldPrice,
             addToStock: true,
@@ -1230,17 +1517,22 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
   };
 
   const handleSaveOcrBillAndStock = () => {
+    if (!ocrDealerName.trim()) {
+      alert('Please enter Wholesaler / Dealer Name.');
+      return;
+    }
     const totalBillAmt = ocrItems.reduce((s, i) => s + i.newPurchasePrice * i.qty, 0);
     const todayIso = new Date().toISOString().split('T')[0];
 
     const newWholesalerEntry: WholesalerEntry = {
       id: Date.now().toString(),
-      dealerName: ocrDealerName.trim() || 'Wholesaler',
+      dealerName: ocrDealerName.trim(),
       date: todayIso,
       billAmount: totalBillAmt,
       paidAmount: 0,
       note: `AI Scanned Bill (${ocrItems.length} items)`,
       billPhoto: ocrPhotoBase64 || undefined,
+      paymentHistory: [],
     };
     setWholesalers([newWholesalerEntry, ...wholesalers]);
     syncWholesalerToCloud(newWholesalerEntry);
@@ -1336,8 +1628,20 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
 
   const handleManualUdhaarSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!uName.trim() || !Number(uAmount)) return;
-    addOrUpdateCustomerUdhaar(uName, uPhone, Number(uAmount));
+    if (uName.trim().length < 2) {
+      alert('Please enter a valid Customer Name (minimum 2 characters).');
+      return;
+    }
+    if (!isValidOptionalPhone(uPhone)) {
+      alert('Please enter a valid 10-digit Mobile Number or leave it blank.');
+      return;
+    }
+    const amt = Number(uAmount);
+    if (!amt || amt <= 0) {
+      alert('Please enter a valid Udhaar amount greater than ₹0.');
+      return;
+    }
+    addOrUpdateCustomerUdhaar(uName, uPhone, amt);
     setUName('');
     setUPhone('');
     setUAmount('');
@@ -1346,28 +1650,64 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
 
   const handleSettleUdhaar = (u: CustomerUdhaar) => {
     const paidStr = prompt(`How much did ${u.name} (Pending: ₹${u.balance}) pay?`, String(u.balance));
+    if (paidStr === null) return;
     const paid = Number(paidStr);
-    if (!paid || paid <= 0) return;
+    if (!paid || paid <= 0 || paid > u.balance) {
+      alert(`Please enter a valid amount between ₹1 and ₹${u.balance}.`);
+      return;
+    }
     addOrUpdateCustomerUdhaar(u.name, u.phone, -paid);
 
     const todayIso = new Date().toISOString().split('T')[0];
-    setUdhaarCollections((prev) => [
-      { id: Date.now().toString(), isoDate: todayIso, customerName: u.name, amount: paid },
-      ...prev,
-    ]);
+    const colRecord: UdhaarCollectionRecord = {
+      id: Date.now().toString(),
+      isoDate: todayIso,
+      customerName: u.name,
+      amount: paid,
+    };
+    setUdhaarCollections((prev) => [colRecord, ...prev]);
+
+    // Sync Today's Collection to Cloud safely
+    syncExpenseToCloud({
+      id: colRecord.id,
+      date: new Date().toLocaleDateString('en-IN'),
+      isoDate: todayIso,
+      title: `__UDHAAR_COLLECTION__:${u.name}`,
+      amount: paid,
+    });
   };
 
   const handleAddWholesalerSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!wDealerName.trim() || !Number(wBillAmt)) return;
+    if (wDealerName.trim().length < 2) {
+      alert('Please enter a valid Wholesaler / Agency Name.');
+      return;
+    }
+    const billAmt = Number(wBillAmt);
+    const paidAmt = Number(wPaidAmt) || 0;
+    if (!billAmt || billAmt <= 0) {
+      alert('Total Bill amount must be greater than ₹0.');
+      return;
+    }
+    if (paidAmt < 0 || paidAmt > billAmt) {
+      alert('Paid Now amount cannot be negative or greater than Total Bill.');
+      return;
+    }
+
+    const initialHistory: WholesalerPaymentLog[] =
+      paidAmt > 0
+        ? [{ id: `${Date.now()}-init`, date: new Date().toLocaleDateString('en-IN'), amount: paidAmt, mode: 'Cash' }]
+        : [];
+
     const entry: WholesalerEntry = {
       id: Date.now().toString(),
       dealerName: wDealerName.trim(),
       date: wDate,
-      billAmount: Number(wBillAmt),
-      paidAmount: Number(wPaidAmt) || 0,
+      billAmount: billAmt,
+      paidAmount: paidAmt,
       note: wNote.trim(),
       billPhoto: wPhoto || undefined,
+      paymentHistory: initialHistory,
     };
     setWholesalers([entry, ...wholesalers]);
     syncWholesalerToCloud(entry);
@@ -1379,17 +1719,36 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
     setShowAddWholesalerModal(false);
   };
 
-  // --- WHOLESALER PAYMENT JAMA ---
+  // --- WHOLESALER PAYMENT JAMA WITH STRUCTURED HISTORY ---
   const handleConfirmWholesalerPayment = (e: React.FormEvent) => {
     e.preventDefault();
     if (!payWholesalerTarget) return;
     const amt = Number(wPayInput);
-    if (!amt || amt <= 0) return;
+    const pending = Math.max(0, payWholesalerTarget.billAmount - payWholesalerTarget.paidAmount);
+    if (!amt || amt <= 0 || amt > pending) {
+      alert(`Please enter a valid amount between ₹1 and ₹${pending}.`);
+      return;
+    }
+
+    const todayStr = new Date().toLocaleDateString('en-IN');
+    const existingLogs =
+      payWholesalerTarget.paymentHistory && payWholesalerTarget.paymentHistory.length > 0
+        ? payWholesalerTarget.paymentHistory
+        : parseWholesalerNoteHistory(payWholesalerTarget.note);
+
+    const newLog: WholesalerPaymentLog = {
+      id: Date.now().toString(),
+      date: todayStr,
+      amount: amt,
+      mode: wPayMode,
+    };
+    const updatedLogs = [...existingLogs, newLog];
 
     const updatedEntry: WholesalerEntry = {
       ...payWholesalerTarget,
       paidAmount: payWholesalerTarget.paidAmount + amt,
-      note: `${payWholesalerTarget.note ? payWholesalerTarget.note + ' | ' : ''}Paid ₹${amt} (${wPayMode}) on ${new Date().toLocaleDateString('en-IN')}`,
+      note: updatedLogs.map((l) => `Paid ₹${l.amount} (${l.mode}) on ${l.date}`).join(' | '),
+      paymentHistory: updatedLogs,
     };
 
     setWholesalers((prev) => prev.map((w) => (w.id === updatedEntry.id ? updatedEntry : w)));
@@ -1400,14 +1759,22 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
 
   const handleAddExpenseSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!expTitle.trim() || !Number(expAmount)) return;
+    if (expTitle.trim().length < 2) {
+      alert('Please enter a valid Expense Title.');
+      return;
+    }
+    const amt = Number(expAmount);
+    if (!amt || amt <= 0) {
+      alert('Please enter a valid Expense Amount greater than ₹0.');
+      return;
+    }
     const todayIso = new Date().toISOString().split('T')[0];
     const newExp: ExpenseItem = {
       id: Date.now().toString(),
       date: new Date().toLocaleDateString('en-IN'),
       isoDate: todayIso,
       title: expTitle.trim(),
-      amount: Number(expAmount),
+      amount: amt,
     };
     setExpenses([newExp, ...expenses]);
     syncExpenseToCloud(newExp);
@@ -1432,7 +1799,7 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
     });
   });
 
-  // --- ACCURATE GALLA & ITEM-WISE PROFIT BREAKDOWN ---
+  // --- ACCURATE GALLA ---
   const todayIso = new Date().toISOString().split('T')[0];
   const todaysBills = bills.filter((b) => b.isoDate === todayIso && !b.returned && b.totalAmount > 0);
   const todayCash = todaysBills.filter((b) => b.paymentMode === 'Cash').reduce((s, b) => s + b.totalAmount, 0);
@@ -1447,28 +1814,6 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
   const todayUdhaarCollected = udhaarCollections
     .filter((c) => c.isoDate === todayIso)
     .reduce((sum, c) => sum + c.amount, 0);
-
-  // Item-wise sales & profit list for today
-  const itemSalesMap = new Map<string, { name: string; variant: string; qty: number; revenue: number; profit: number }>();
-  todaysBills.forEach((bill) => {
-    bill.items.forEach((item) => {
-      const netQty = item.qty - (item.returnedQty || 0);
-      if (netQty <= 0) return;
-      const key = `${item.productName}__${item.variantLabel}`;
-      const existing = itemSalesMap.get(key) || {
-        name: item.productName,
-        variant: item.variantLabel,
-        qty: 0,
-        revenue: 0,
-        profit: 0,
-      };
-      existing.qty += netQty;
-      existing.revenue += item.sellingPrice * netQty;
-      existing.profit += (item.sellingPrice - item.purchasePrice) * netQty;
-      itemSalesMap.set(key, existing);
-    });
-  });
-  const todaySoldItemsList = Array.from(itemSalesMap.values());
 
   // --- CLOUD LOGIN / SHOP SETUP SCREEN ---
   if (!shop) {
@@ -1510,12 +1855,12 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
             <form onSubmit={handleExistingShopLogin} className="space-y-4">
               <div>
                 <label className="block text-sm font-semibold text-slate-700 mb-1">
-                  Mobile Number or Email ID *
+                  10-Digit Mobile Number or Valid Email ID *
                 </label>
                 <input
                   type="text"
                   required
-                  placeholder="e.g. 9876543210"
+                  placeholder="e.g. 9876543210 or shop@gmail.com"
                   value={loginIdInput}
                   onChange={(e) => setLoginIdInput(e.target.value)}
                   className="w-full border border-slate-300 rounded-xl px-3 py-2.5 text-sm focus:outline-none focus:border-indigo-600"
@@ -1533,12 +1878,12 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
             <form onSubmit={handleSaveShop} className="space-y-3.5">
               <div>
                 <label className="block text-xs font-bold text-slate-700 mb-1">
-                  Owner Mobile Number / Email (Cloud ID) *
+                  10-Digit Mobile Number or Valid Email (Cloud ID) *
                 </label>
                 <input
                   type="text"
                   required
-                  placeholder="e.g. 9876543210"
+                  placeholder="e.g. 9876543210 or shop@gmail.com"
                   value={loginIdInput}
                   onChange={(e) => setLoginIdInput(e.target.value)}
                   className="w-full border border-slate-300 rounded-xl px-3 py-2 text-sm focus:outline-none focus:border-indigo-600"
@@ -1592,12 +1937,15 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">Owner Security PIN</label>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">4-Digit Security PIN *</label>
                   <input
                     type="text"
+                    required
                     maxLength={4}
+                    pattern="\d{4}"
+                    placeholder="1234"
                     value={ownerPin}
-                    onChange={(e) => setOwnerPin(e.target.value)}
+                    onChange={(e) => setOwnerPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
                     className="w-full border border-slate-300 rounded-xl px-3 py-2 text-xs"
                   />
                 </div>
@@ -1635,6 +1983,14 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
     p.category.toLowerCase().includes(billSearch.toLowerCase())
   );
 
+  const filteredPastBills = bills.filter(
+    (b) =>
+      b.id.toLowerCase().includes(pastBillSearch.toLowerCase()) ||
+      b.customerName.toLowerCase().includes(pastBillSearch.toLowerCase()) ||
+      b.customerPhone.includes(pastBillSearch) ||
+      b.paymentMode.toLowerCase().includes(pastBillSearch.toLowerCase())
+  );
+
   return (
     <div className="min-h-screen bg-slate-100 pb-28 font-sans max-w-md mx-auto shadow-xl relative">
       {/* TOP HEADER */}
@@ -1653,7 +2009,10 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
           </div>
           <div className="flex gap-1.5">
             <button
-              onClick={() => setShowPastBillsModal(true)}
+              onClick={() => {
+                setPastBillSearch('');
+                setShowPastBillsModal(true);
+              }}
               className="text-xs bg-indigo-800 px-2.5 py-1.5 rounded-lg flex items-center gap-1 text-white"
             >
               <Receipt className="w-3.5 h-3.5" /> Bills
@@ -1683,15 +2042,36 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
       {activeTab === 'billing' && (
         <div className="p-3 space-y-3">
           <div className="flex gap-2">
-            <div className="relative flex-1">
-              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-3" />
+            <div className="relative flex-1 flex items-center">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3" />
               <input
                 type="text"
                 placeholder="Search items..."
                 value={billSearch}
                 onChange={(e) => setBillSearch(e.target.value)}
-                className="w-full bg-white border border-slate-200 rounded-xl pl-9 pr-3 py-2 text-sm focus:outline-none"
+                className="w-full bg-white border border-slate-200 rounded-xl pl-9 pr-14 py-2 text-sm focus:outline-none"
               />
+              {billSearch && (
+                <button
+                  type="button"
+                  onClick={() => setBillSearch('')}
+                  className="absolute right-8 text-slate-400 hover:text-slate-600 p-1"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={startBillVoiceSearch}
+                className={`absolute right-2 p-1 rounded-lg transition ${
+                  isBillSearchListening
+                    ? 'bg-red-100 text-red-600 animate-pulse'
+                    : 'text-indigo-600 hover:bg-indigo-50'
+                }`}
+                title="Speak item name to search"
+              >
+                <Mic className="w-4 h-4" />
+              </button>
             </div>
             <button
               onClick={() => setShowDirectAmountModal(true)}
@@ -1911,11 +2291,20 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
                           {product.category}
                         </span>
                       </div>
-                      {!isStaffMode && (
-                        <button onClick={() => deleteProduct(product.id)} className="text-slate-400 hover:text-red-500 p-1">
-                          <Trash2 className="w-4 h-4" />
+                      <div className="flex items-center gap-1">
+                        <button
+                          onClick={() => openEditProduct(product)}
+                          className="bg-indigo-50 text-indigo-700 hover:bg-indigo-100 px-2 py-1 rounded-lg text-[11px] font-bold flex items-center gap-1"
+                          title="Edit Rates or Add Stock"
+                        >
+                          <Edit3 className="w-3 h-3" /> +Stock
                         </button>
-                      )}
+                        {!isStaffMode && (
+                          <button onClick={() => deleteProduct(product.id)} className="text-slate-400 hover:text-red-500 p-1">
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        )}
+                      </div>
                     </div>
                   </div>
                 </div>
@@ -2083,13 +2472,17 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
               ) : (
                 wholesalers.map((w) => {
                   const pending = Math.max(0, w.billAmount - w.paidAmount);
+                  const logsCount =
+                    w.paymentHistory && w.paymentHistory.length > 0
+                      ? w.paymentHistory.length
+                      : parseWholesalerNoteHistory(w.note).length;
+
                   return (
                     <div key={w.id} className="bg-white p-3.5 rounded-2xl shadow-sm border space-y-2">
                       <div className="flex justify-between items-start">
                         <div>
                           <h4 className="font-bold text-sm text-slate-800">{w.dealerName}</h4>
-                          <p className="text-[11px] text-slate-500">Date: {w.date}</p>
-                          {w.note && <p className="text-[11px] text-slate-600 mt-0.5">{w.note}</p>}
+                          <p className="text-[11px] text-slate-500">Bill Date: {w.date}</p>
                         </div>
                         <div className="text-right text-xs">
                           <p className="text-slate-500">Bill: ₹{w.billAmount}</p>
@@ -2098,7 +2491,7 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
                         </div>
                       </div>
 
-                      <div className="flex gap-2 pt-1">
+                      <div className="flex gap-1.5 pt-1.5 border-t">
                         {pending > 0 && (
                           <button
                             onClick={() => {
@@ -2106,17 +2499,25 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
                               setWPayInput(String(pending));
                               setWPayMode('Cash');
                             }}
-                            className="flex-1 bg-emerald-600 text-white py-1.5 rounded-lg text-xs font-bold"
+                            className="flex-1 bg-emerald-600 text-white py-1.5 px-2 rounded-lg text-xs font-bold"
                           >
                             Pay Dealer (Jama)
                           </button>
                         )}
+                        <button
+                          onClick={() => setViewHistoryWholesaler(w)}
+                          className="bg-indigo-50 hover:bg-indigo-100 text-indigo-700 py-1.5 px-2.5 rounded-lg text-xs font-bold flex items-center justify-center gap-1"
+                          title="View Payment History List"
+                        >
+                          <History className="w-3.5 h-3.5" /> ({logsCount})
+                        </button>
                         {w.billPhoto && (
                           <button
                             onClick={() => setViewBillPhoto(w.billPhoto!)}
-                            className="flex-1 bg-slate-100 hover:bg-slate-200 text-slate-700 py-1.5 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5"
+                            className="bg-slate-100 hover:bg-slate-200 text-slate-700 py-1.5 px-2.5 rounded-lg text-xs font-bold flex items-center justify-center gap-1"
+                            title="View Bill Photo"
                           >
-                            <ImageIcon className="w-3.5 h-3.5 text-indigo-600" /> View Bill Photo
+                            <ImageIcon className="w-3.5 h-3.5 text-indigo-600" /> Photo
                           </button>
                         )}
                       </div>
@@ -2174,34 +2575,6 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
                 </div>
               </div>
 
-              {/* TODAY'S SOLD ITEMS & PROFIT BREAKDOWN */}
-              <div className="bg-white p-3.5 rounded-2xl shadow-sm border space-y-2.5">
-                <div className="flex justify-between items-center border-b pb-2">
-                  <h4 className="font-bold text-sm text-slate-800">Today's Sold Items & Profit</h4>
-                  <span className="text-xs font-bold text-indigo-600">{todaySoldItemsList.length} Items</span>
-                </div>
-
-                {todaySoldItemsList.length === 0 ? (
-                  <p className="text-xs text-slate-400 py-2">No items sold today yet.</p>
-                ) : (
-                  <div className="space-y-1.5">
-                    {todaySoldItemsList.map((item, idx) => (
-                      <div key={idx} className="flex justify-between items-center text-xs bg-slate-50 p-2.5 rounded-xl">
-                        <div>
-                          <p className="font-bold text-slate-800">{item.name}</p>
-                          <p className="text-[11px] text-slate-500">
-                            {item.variant} • Sold: {item.qty} pcs • ₹{item.revenue}
-                          </p>
-                        </div>
-                        <span className="font-extrabold text-emerald-700 bg-emerald-50 px-2 py-1 rounded-lg">
-                          +₹{item.profit}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-
               <div className="bg-white p-3.5 rounded-2xl shadow-sm border space-y-2.5">
                 <div className="flex justify-between items-center">
                   <h4 className="font-bold text-sm text-slate-800">Today's Shop Expenses</h4>
@@ -2225,6 +2598,26 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
                     ))}
                   </div>
                 )}
+              </div>
+
+              {/* DATA SAFETY & BACKUP CARD */}
+              <div className="bg-white p-3.5 rounded-2xl shadow-sm border space-y-2.5">
+                <div className="flex items-center gap-1.5 text-slate-800 font-bold text-xs">
+                  <ShieldCheck className="w-4 h-4 text-emerald-600" />
+                  <span>Shop Data Safety & Local Backup</span>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    onClick={handleExportBackup}
+                    className="bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold py-2 px-3 rounded-xl text-xs flex items-center justify-center gap-1.5"
+                  >
+                    <Download className="w-3.5 h-3.5 text-indigo-600" /> Download Backup
+                  </button>
+                  <label className="bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold py-2 px-3 rounded-xl text-xs flex items-center justify-center gap-1.5 cursor-pointer">
+                    <Upload className="w-3.5 h-3.5 text-emerald-600" /> Restore File
+                    <input type="file" accept=".json" onChange={handleImportBackup} className="hidden" />
+                  </label>
+                </div>
               </div>
             </>
           )}
@@ -2267,7 +2660,7 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
                 <Mic className="w-7 h-7" />
               </button>
               <p className="text-xs font-semibold text-slate-600 mt-2">
-                {isListening ? 'Listening... Speak now!' : 'Tap mic to speak (or type below)'}
+                {isListening ? 'Listening... Speak now!' : 'Tap mic to speak (Auto saves in English)'}
               </p>
             </div>
 
@@ -2292,7 +2685,7 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
               <div className="bg-amber-50 border-2 border-amber-300 rounded-2xl p-3.5 space-y-2.5">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-extrabold text-amber-900 flex items-center gap-1">
-                    <Edit3 className="w-3.5 h-3.5" /> Confirm Entry Details:
+                    <Edit3 className="w-3.5 h-3.5" /> Confirm Entry (English):
                   </span>
                   <select
                     value={voiceParsed.type}
@@ -2309,7 +2702,7 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
 
                 <div className="grid grid-cols-2 gap-2 text-xs">
                   <div>
-                    <label className="text-[10px] text-slate-500 font-bold">Name / Item:</label>
+                    <label className="text-[10px] text-slate-500 font-bold">Name / Item (English):</label>
                     <input
                       type="text"
                       value={voiceParsed.name}
@@ -2321,8 +2714,9 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
                     <label className="text-[10px] text-slate-500 font-bold">Amount ₹:</label>
                     <input
                       type="number"
+                      min={1}
                       value={voiceParsed.amount}
-                      onChange={(e) => setVoiceParsed({ ...voiceParsed, amount: Number(e.target.value) })}
+                      onChange={(e) => setVoiceParsed({ ...voiceParsed, amount: Math.max(0, Number(e.target.value)) })}
                       className="w-full bg-white border rounded-lg px-2 py-1.5 font-extrabold text-indigo-700"
                     />
                   </div>
@@ -2343,8 +2737,9 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
                       <label className="text-[10px] text-slate-500 font-bold">Quantity:</label>
                       <input
                         type="number"
+                        min={1}
                         value={voiceParsed.qty}
-                        onChange={(e) => setVoiceParsed({ ...voiceParsed, qty: Number(e.target.value) })}
+                        onChange={(e) => setVoiceParsed({ ...voiceParsed, qty: Math.max(1, Number(e.target.value)) })}
                         className="w-full bg-white border rounded-lg px-2 py-1"
                       />
                     </div>
@@ -2455,10 +2850,11 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
                             <span className="text-[9px] text-slate-500 block">Qty</span>
                             <input
                               type="number"
+                              min={1}
                               value={item.qty}
                               onChange={(e) => {
                                 const copy = [...ocrItems];
-                                copy[idx].qty = Number(e.target.value);
+                                copy[idx].qty = Math.max(1, Number(e.target.value));
                                 setOcrItems(copy);
                               }}
                               className="w-full bg-white border rounded px-1.5 py-1 font-bold"
@@ -2468,10 +2864,11 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
                             <span className="text-[9px] text-slate-500 block">Cost ₹</span>
                             <input
                               type="number"
+                              min={0}
                               value={item.newPurchasePrice}
                               onChange={(e) => {
                                 const copy = [...ocrItems];
-                                copy[idx].newPurchasePrice = Number(e.target.value);
+                                copy[idx].newPurchasePrice = Math.max(0, Number(e.target.value));
                                 setOcrItems(copy);
                               }}
                               className="w-full bg-white border rounded px-1.5 py-1 font-bold"
@@ -2481,10 +2878,11 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
                             <span className="text-[9px] text-slate-500 block">Sell ₹</span>
                             <input
                               type="number"
+                              min={0}
                               value={item.sellingPrice}
                               onChange={(e) => {
                                 const copy = [...ocrItems];
-                                copy[idx].sellingPrice = Number(e.target.value);
+                                copy[idx].sellingPrice = Math.max(0, Number(e.target.value));
                                 setOcrItems(copy);
                               }}
                               className="w-full bg-white border rounded px-1.5 py-1 font-bold text-indigo-700"
@@ -2598,8 +2996,9 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
               <input
                 type="number"
                 required
+                min={1}
                 autoFocus
-                placeholder="Amount ₹ (e.g. 250)"
+                placeholder="Amount ₹ (e.g. 250) *"
                 value={directAmount}
                 onChange={(e) => setDirectAmount(e.target.value)}
                 className="w-full border rounded-xl px-3 py-2 text-base font-bold"
@@ -2678,6 +3077,7 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
               <div className="grid grid-cols-2 gap-2">
                 <input
                   type="text"
+                  required={paymentMode === 'Udhaar'}
                   placeholder={paymentMode === 'Udhaar' ? 'Customer Name *' : 'Customer Name (Opt)'}
                   value={customerName}
                   onChange={(e) => setCustomerName(e.target.value)}
@@ -2685,9 +3085,10 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
                 />
                 <input
                   type="tel"
-                  placeholder="Mobile No. (WhatsApp/SMS)"
+                  maxLength={10}
+                  placeholder="10-Digit Mobile (Opt)"
                   value={customerPhone}
-                  onChange={(e) => setCustomerPhone(e.target.value)}
+                  onChange={(e) => setCustomerPhone(e.target.value.replace(/\D/g, '').slice(0, 10))}
                   className="border rounded-xl px-3 py-2 text-xs"
                 />
               </div>
@@ -2733,18 +3134,30 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
 
       {showPastBillsModal && (
         <div className="fixed inset-0 bg-black/60 z-50 flex items-end sm:items-center justify-center p-3">
-          <div className="bg-white w-full max-w-md rounded-2xl p-4 max-h-[85vh] overflow-y-auto">
-            <div className="flex justify-between items-center mb-3">
+          <div className="bg-white w-full max-w-md rounded-2xl p-4 max-h-[85vh] overflow-y-auto space-y-3">
+            <div className="flex justify-between items-center">
               <h3 className="font-bold text-base text-slate-800">Past Bills & Item Return</h3>
               <button onClick={() => setShowPastBillsModal(false)} className="text-slate-400">
                 <X className="w-5 h-5" />
               </button>
             </div>
-            {bills.length === 0 ? (
-              <p className="text-xs text-slate-400 text-center py-6">No bills generated yet.</p>
+
+            <div className="relative">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+              <input
+                type="text"
+                placeholder="Search by Bill No, Customer, Phone or Mode..."
+                value={pastBillSearch}
+                onChange={(e) => setPastBillSearch(e.target.value)}
+                className="w-full bg-slate-50 border border-slate-200 rounded-xl pl-9 pr-3 py-2 text-xs focus:outline-none"
+              />
+            </div>
+
+            {filteredPastBills.length === 0 ? (
+              <p className="text-xs text-slate-400 text-center py-6">No matching bills found.</p>
             ) : (
               <div className="space-y-2.5">
-                {bills.map((b) => (
+                {filteredPastBills.map((b) => (
                   <div key={b.id} className="border rounded-xl p-3 text-xs space-y-1.5 bg-slate-50">
                     <div className="flex justify-between font-bold text-slate-800">
                       <span>{b.id} • {b.customerName}</span>
@@ -2882,14 +3295,16 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
               />
               <input
                 type="tel"
-                placeholder="Mobile Number"
+                maxLength={10}
+                placeholder="10-Digit Mobile Number (Opt)"
                 value={uPhone}
-                onChange={(e) => setUPhone(e.target.value)}
+                onChange={(e) => setUPhone(e.target.value.replace(/\D/g, '').slice(0, 10))}
                 className="w-full border rounded-xl px-3 py-2 text-sm"
               />
               <input
                 type="number"
                 required
+                min={1}
                 placeholder="Udhaar Amount ₹ *"
                 value={uAmount}
                 onChange={(e) => setUAmount(e.target.value)}
@@ -2920,6 +3335,8 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
               <input
                 type="number"
                 required
+                min={1}
+                max={Math.max(1, payWholesalerTarget.billAmount - payWholesalerTarget.paidAmount)}
                 autoFocus
                 placeholder="Amount Paid ₹ *"
                 value={wPayInput}
@@ -2957,6 +3374,73 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
         </div>
       )}
 
+      {/* WHOLESALER PAYMENT HISTORY LIST MODAL */}
+      {viewHistoryWholesaler && (
+        <div className="fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-4">
+          <div className="bg-white w-full max-w-sm rounded-2xl p-4 space-y-3">
+            <div className="flex justify-between items-center border-b pb-2">
+              <div>
+                <h3 className="font-bold text-base text-slate-800">{viewHistoryWholesaler.dealerName}</h3>
+                <p className="text-[11px] text-slate-500">Payment History & Ledger</p>
+              </div>
+              <button onClick={() => setViewHistoryWholesaler(null)} className="text-slate-400">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="bg-slate-50 p-2.5 rounded-xl flex justify-between text-xs font-bold">
+              <span>Total Bill: ₹{viewHistoryWholesaler.billAmount}</span>
+              <span className="text-emerald-700">Paid: ₹{viewHistoryWholesaler.paidAmount}</span>
+              <span className="text-red-600">
+                Due: ₹{Math.max(0, viewHistoryWholesaler.billAmount - viewHistoryWholesaler.paidAmount)}
+              </span>
+            </div>
+
+            {(() => {
+              const logs =
+                viewHistoryWholesaler.paymentHistory && viewHistoryWholesaler.paymentHistory.length > 0
+                  ? viewHistoryWholesaler.paymentHistory
+                  : parseWholesalerNoteHistory(viewHistoryWholesaler.note);
+
+              if (logs.length === 0) {
+                return (
+                  <p className="text-xs text-slate-400 text-center py-6">
+                    No payments recorded for this bill yet.
+                  </p>
+                );
+              }
+              return (
+                <div className="space-y-1.5 max-h-60 overflow-y-auto">
+                  {logs.map((log, idx) => (
+                    <div
+                      key={log.id || idx}
+                      className="flex justify-between items-center bg-emerald-50/70 border border-emerald-200 px-3 py-2 rounded-xl text-xs"
+                    >
+                      <div>
+                        <p className="font-bold text-slate-800">
+                          #{idx + 1} • Paid ₹{log.amount}
+                        </p>
+                        <p className="text-[10px] text-slate-500">Date: {log.date}</p>
+                      </div>
+                      <span className="bg-white border border-emerald-200 text-emerald-800 font-bold px-2 py-0.5 rounded-lg text-[10px]">
+                        {log.mode}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              );
+            })()}
+
+            <button
+              onClick={() => setViewHistoryWholesaler(null)}
+              className="w-full py-2.5 rounded-xl bg-slate-100 text-slate-700 font-bold text-xs"
+            >
+              Close History
+            </button>
+          </div>
+        </div>
+      )}
+
       {showAddWholesalerModal && (
         <div className="fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-4">
           <div className="bg-white w-full max-w-sm rounded-2xl p-4">
@@ -2979,7 +3463,7 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
                 />
                 <input
                   type="text"
-                  placeholder="Note"
+                  placeholder="Note (Opt)"
                   value={wNote}
                   onChange={(e) => setWNote(e.target.value)}
                   className="border rounded-xl px-2.5 py-2 text-xs"
@@ -2989,6 +3473,7 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
                 <input
                   type="number"
                   required
+                  min={1}
                   placeholder="Total Bill ₹ *"
                   value={wBillAmt}
                   onChange={(e) => setWBillAmt(e.target.value)}
@@ -2996,6 +3481,7 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
                 />
                 <input
                   type="number"
+                  min={0}
                   placeholder="Paid Now ₹"
                   value={wPaidAmt}
                   onChange={(e) => setWPaidAmt(e.target.value)}
@@ -3054,6 +3540,7 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
               <input
                 type="number"
                 required
+                min={1}
                 placeholder="Amount ₹ *"
                 value={expAmount}
                 onChange={(e) => setExpAmount(e.target.value)}
@@ -3076,8 +3563,16 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
         <div className="fixed inset-0 bg-black/60 z-50 flex items-end sm:items-center justify-center p-2">
           <div className="bg-white w-full max-w-md rounded-2xl p-4 max-h-[90vh] overflow-y-auto">
             <div className="flex justify-between items-center mb-3">
-              <h2 className="font-bold text-base text-slate-800">Add New Stock (Size / Rate Matrix)</h2>
-              <button onClick={() => setShowAddModal(false)} className="text-slate-400 text-sm font-bold px-2">
+              <h2 className="font-bold text-base text-slate-800">
+                {editingProduct ? `Update Stock: ${editingProduct.name}` : 'Add New Stock (Size / Rate Matrix)'}
+              </h2>
+              <button
+                onClick={() => {
+                  setEditingProduct(null);
+                  setShowAddModal(false);
+                }}
+                className="text-slate-400 text-sm font-bold px-2"
+              >
                 ✕ Close
               </button>
             </div>
@@ -3161,33 +3656,36 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
                       />
                       <input
                         type="number"
+                        min={0}
                         placeholder="Cost ₹"
                         value={v.purchasePrice || ''}
                         onChange={(e) => {
                           const updated = [...variants];
-                          updated[idx].purchasePrice = Number(e.target.value);
+                          updated[idx].purchasePrice = Math.max(0, Number(e.target.value));
                           setVariants(updated);
                         }}
                         className="col-span-3 border rounded px-1.5 py-1 text-xs"
                       />
                       <input
                         type="number"
+                        min={0}
                         placeholder="Sell ₹"
                         value={v.sellingPrice || ''}
                         onChange={(e) => {
                           const updated = [...variants];
-                          updated[idx].sellingPrice = Number(e.target.value);
+                          updated[idx].sellingPrice = Math.max(0, Number(e.target.value));
                           setVariants(updated);
                         }}
                         className="col-span-3 border rounded px-1.5 py-1 text-xs"
                       />
                       <input
                         type="number"
+                        min={0}
                         placeholder="Qty"
                         value={v.stock || ''}
                         onChange={(e) => {
                           const updated = [...variants];
-                          updated[idx].stock = Number(e.target.value);
+                          updated[idx].stock = Math.max(0, Number(e.target.value));
                           setVariants(updated);
                         }}
                         className="col-span-3 border rounded px-1.5 py-1 text-xs font-bold text-indigo-700"
@@ -3201,7 +3699,7 @@ Return JSON: {"type": "udhaar" | "sale" | "expense", "name": "customer or item o
                 type="submit"
                 className="w-full bg-indigo-600 text-white font-bold py-3 rounded-xl shadow flex items-center justify-center gap-2"
               >
-                <CheckCircle2 className="w-4 h-4" /> Save Stock
+                <CheckCircle2 className="w-4 h-4" /> {editingProduct ? 'Update Stock' : 'Save Stock'}
               </button>
             </form>
           </div>
